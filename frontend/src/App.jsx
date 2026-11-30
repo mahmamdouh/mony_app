@@ -218,6 +218,9 @@ function App() {
   const [volume, setVolume] = useState(50);
   const [searchResults, setSearchResults] = useState([]);
   const [selectedMosque, setSelectedMosque] = useState(null);
+  const [mosqueSlug, setMosqueSlug] = useState('');
+  const [prayerCity, setPrayerCity] = useState('Eindhoven');
+  const [prayerCountry, setPrayerCountry] = useState('Netherlands');
   const [adhanSettings, setAdhanSettings] = useState({
     Fajr: '', Dhuhr: '', Asr: '', Maghrib: '', Isha: ''
   });
@@ -335,7 +338,16 @@ function App() {
           Asr: r.data.asr_adhan || '', Maghrib: r.data.maghrib_adhan || '',
           Isha: r.data.isha_adhan || ''
         });
-        if (r.data.mosque_uuid) setSelectedMosque({ uuid: r.data.mosque_uuid, name: r.data.mosque_name });
+        if (r.data.mosque_slug) setMosqueSlug(r.data.mosque_slug);
+        if (r.data.city) setPrayerCity(r.data.city);
+        if (r.data.country) setPrayerCountry(r.data.country);
+        if (r.data.mosque_name || r.data.city) {
+          setSelectedMosque({
+            uuid: r.data.mosque_uuid || '',
+            name: r.data.mosque_name || `${r.data.city}, ${r.data.country || ''}`,
+            slug: r.data.mosque_slug || ''
+          });
+        }
       }
     } catch { }
   };
@@ -359,16 +371,12 @@ function App() {
   const syncPrayers = async () => {
     setIsSyncingPrayers(true);
     try {
-      await axios.post('/api/prayers/sync');
-      // Poll until we get data (sync runs asynchronously)
-      let retries = 10;
-      while (retries-- > 0) {
-        await new Promise(r => setTimeout(r, 3000));
-        const res = await axios.get('/api/prayers');
-        if (Object.keys(res.data).length > 0) {
-          setPrayers(res.data);
-          break;
-        }
+      const res = await axios.post('/api/prayers/sync');
+      if (res.data?.status === 'ok' && res.data.times) {
+        setPrayers(res.data.times);
+      } else {
+        const fallback = await axios.get('/api/prayers');
+        if (Object.keys(fallback.data).length > 0) setPrayers(fallback.data);
       }
     } catch { }
     setIsSyncingPrayers(false);
@@ -417,31 +425,54 @@ function App() {
 
   const handleMosqueSelect = async (mosque) => {
     setSelectedMosque(mosque);
+    if (mosque.slug !== undefined) setMosqueSlug(mosque.slug || '');
+    if (mosque.aladhan_city) setPrayerCity(mosque.aladhan_city);
+    if (mosque.aladhan_country) setPrayerCountry(mosque.aladhan_country);
     setSearchResults([]);
     setIsSyncingMawaqit(true);
     try {
-      const r = await axios.get(`/api/mawaqit/sync?slug=${mosque.slug || mosque.uuid}`);
-      if (r.data.status === 'ok' && r.data.times) {
+      const params = new URLSearchParams();
+      if (mosque.slug) params.set('slug', mosque.slug);
+      if (mosque.aladhan_city) params.set('city', mosque.aladhan_city);
+      if (mosque.aladhan_country) params.set('country', mosque.aladhan_country);
+      const r = await axios.get(`/api/mawaqit/sync?${params.toString()}`);
+      if (r.data.status === 'ok' && r.data.prayers) {
+        setPrayers(r.data.prayers);
+      } else if (r.data.status === 'ok' && r.data.times) {
         const t = r.data.times;
-        if (t.length >= 5) setPrayers({ Fajr: t[0], Dhuhr: t[1], Asr: t[2], Maghrib: t[3], Isha: t[4] });
+        if (t.length >= 6) setPrayers({ Fajr: t[0], Shuruq: t[1], Dhuhr: t[2], Asr: t[3], Maghrib: t[4], Isha: t[5] });
+        else if (t.length >= 5) setPrayers({ Fajr: t[0], Dhuhr: t[1], Asr: t[2], Maghrib: t[3], Isha: t[4] });
       }
     } catch { }
     setIsSyncingMawaqit(false);
   };
 
   const saveMawaqitConfig = async () => {
+    setIsSyncingMawaqit(true);
     try {
-      await axios.post('/api/mawaqit/settings', {
+      const res = await axios.post('/api/mawaqit/settings', {
         mosque_uuid: selectedMosque?.uuid || '',
-        mosque_name: selectedMosque?.name || '',
+        mosque_name: selectedMosque?.name || (mosqueSlug ? mosqueSlug : `${prayerCity}, ${prayerCountry}`),
+        mosque_slug: mosqueSlug.trim(),
+        city: prayerCity.trim() || 'Eindhoven',
+        country: prayerCountry.trim() || 'Netherlands',
         fajr_adhan: adhanSettings.Fajr,
         dhuhr_adhan: adhanSettings.Dhuhr,
         asr_adhan: adhanSettings.Asr,
         maghrib_adhan: adhanSettings.Maghrib,
         isha_adhan: adhanSettings.Isha,
       });
+      if (res.data?.sync?.status === 'ok' && res.data.sync.times) {
+        setPrayers(res.data.sync.times);
+        setSelectedMosque({
+          uuid: selectedMosque?.uuid || '',
+          name: res.data.sync.mosque_name || selectedMosque?.name || `${prayerCity}, ${prayerCountry}`,
+          slug: mosqueSlug.trim(),
+        });
+      }
       setMosqueModalOpen(false);
     } catch { }
+    setIsSyncingMawaqit(false);
   };
 
   const startRecording = async () => {
@@ -1866,32 +1897,65 @@ function App() {
           {leftTab === 'mosque' && (
             <div className="flex flex-col gap-6 w-full text-left">
               <GlassPanel className="border border-dory-blue/20">
-                <div className="flex flex-col md:flex-row justify-between items-center mb-6">
+                <div className="flex flex-col md:flex-row justify-between items-center mb-6 gap-3">
                   <div className="text-left">
                     <h3 className="text-xl font-bold">Mosque Prayer Sync</h3>
-                    <p className="text-xs text-slate-300 mt-1">Sync local prayer times from your local mosque using Mawaqit slug.</p>
+                    <p className="text-xs text-slate-300 mt-1">
+                      {selectedMosque?.name ? `Active: ${selectedMosque.name}` : `Location: ${prayerCity}, ${prayerCountry}`}
+                    </p>
                   </div>
-                  <button
-                    onClick={syncPrayers}
-                    disabled={isSyncingPrayers}
-                    className="bg-dory-blue hover:bg-dory-blue/80 text-white font-bold px-4 py-2 rounded-xl text-sm transition-all"
-                  >
-                    Sync Times Now
-                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={syncPrayers}
+                      disabled={isSyncingPrayers}
+                      className="bg-dory-blue hover:bg-dory-blue/80 text-white font-bold px-4 py-2 rounded-xl text-sm transition-all flex items-center gap-2 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${isSyncingPrayers ? 'animate-spin' : ''}`} />
+                      {isSyncingPrayers ? 'Syncing...' : 'Sync Times Now'}
+                    </button>
+                    <button
+                      onClick={() => setMosqueModalOpen(true)}
+                      className="bg-white/10 hover:bg-white/20 border border-white/10 text-white font-bold px-4 py-2 rounded-xl text-sm transition-all"
+                    >
+                      Configure Mosque & Adhans
+                    </button>
+                  </div>
                 </div>
 
-                {/* Configure Mosque button */}
-                <div className="flex flex-col items-start gap-4">
-                  <button
-                    onClick={() => setMosqueModalOpen(true)}
-                    className="bg-white/10 hover:bg-white/20 border border-white/10 text-white font-bold px-4 py-2 rounded-xl text-sm transition-all"
-                  >
-                    Configure Mosque Slug & Adhans
-                  </button>
-                  {selectedMosque && (
-                    <p className="text-sm text-dory-yellow">Selected: <strong>{selectedMosque.name}</strong></p>
-                  )}
-                </div>
+                {/* Today's Prayer Times Grid */}
+                {Object.keys(prayers).length > 0 ? (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3">
+                    {['Fajr', 'Shuruq', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'].map(p => {
+                      const isNext = getNextPrayer() === p;
+                      return (
+                        <div
+                          key={p}
+                          className={`p-3 rounded-2xl border text-center transition-all ${
+                            isNext
+                              ? 'bg-dory-blue/30 border-dory-yellow/70 shadow-[0_0_15px_rgba(255,209,59,0.25)]'
+                              : 'bg-black/20 border-white/10'
+                          }`}
+                        >
+                          <p className={`text-xs font-bold uppercase tracking-wider ${isNext ? 'text-dory-yellow' : 'text-slate-300'}`}>
+                            {p}
+                          </p>
+                          <p className="text-xl font-extrabold text-white mt-1">
+                            {prayers[p] || '--:--'}
+                          </p>
+                          {isNext && (
+                            <span className="inline-block mt-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-dory-yellow/20 text-dory-yellow">
+                              Next
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-sm text-slate-300 text-center py-4">
+                    No prayer times loaded yet. Click <strong>Sync Times Now</strong> to fetch today's schedule.
+                  </p>
+                )}
               </GlassPanel>
             </div>
           )}
@@ -2215,7 +2279,7 @@ function App() {
       <Modal isOpen={isMosqueModalOpen} onClose={() => setMosqueModalOpen(false)} title="Mosque & Adhan Settings">
         <div className="space-y-5 text-left">
           <div>
-            <label className="block text-sm font-semibold mb-2 text-slate-300">Find Mosque</label>
+            <label className="block text-sm font-semibold mb-2 text-slate-300">Auto-Detect Location</label>
             <div className="flex gap-2">
               <button
                 type="button"
@@ -2224,9 +2288,44 @@ function App() {
                 className="flex-1 bg-dory-blue hover:bg-dory-blue/80 text-white font-bold py-2.5 px-4 rounded-xl transition-all disabled:opacity-50 flex items-center justify-center gap-2 text-sm shadow-md"
               >
                 {isSyncingMawaqit ? <RefreshCw className="w-4 h-4 animate-spin" /> : null}
-                Scan Nearest Mosques
+                Detect City Automatically
               </button>
             </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-semibold mb-1 text-slate-300">City (Aladhan)</label>
+              <input
+                type="text"
+                value={prayerCity}
+                onChange={e => setPrayerCity(e.target.value)}
+                placeholder="Eindhoven"
+                className="w-full bg-slate-800 border border-slate-600 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-dory-blue"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1 text-slate-300">Country</label>
+              <input
+                type="text"
+                value={prayerCountry}
+                onChange={e => setPrayerCountry(e.target.value)}
+                placeholder="Netherlands"
+                className="w-full bg-slate-800 border border-slate-600 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-dory-blue"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold mb-1 text-slate-300">Mawaqit Mosque Slug or URL (Optional)</label>
+            <input
+              type="text"
+              value={mosqueSlug}
+              onChange={e => setMosqueSlug(e.target.value)}
+              placeholder="e.g. masjid-lsayda-zayneb-caire-00000-egypt"
+              className="w-full bg-slate-800 border border-slate-600 rounded-xl px-3 py-2 text-white text-xs focus:outline-none focus:border-dory-blue"
+            />
+            <p className="text-[11px] text-slate-400 mt-1">Leave blank to use Aladhan API for your city above.</p>
           </div>
 
           {searchResults.length > 0 && (
