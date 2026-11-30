@@ -94,6 +94,7 @@ else:
 
 
 def init_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute('''
             CREATE TABLE IF NOT EXISTS alarms (
@@ -145,6 +146,10 @@ def init_db():
         "ALTER TABLE alarms ADD COLUMN tts_text TEXT",
         "ALTER TABLE events ADD COLUMN use_tts BOOLEAN DEFAULT 0",
         "ALTER TABLE events ADD COLUMN tts_text TEXT",
+        "ALTER TABLE mawaqit_settings ADD COLUMN mosque_slug TEXT",
+        "ALTER TABLE mawaqit_settings ADD COLUMN city TEXT",
+        "ALTER TABLE mawaqit_settings ADD COLUMN country TEXT",
+        "ALTER TABLE mawaqit_settings ADD COLUMN method INTEGER DEFAULT 3",
     ]
     for sql in migrations:
         try:
@@ -345,6 +350,10 @@ class EventModel(BaseModel):
 class MawaqitSettings(BaseModel):
     mosque_uuid: Optional[str] = None
     mosque_name: Optional[str] = None
+    mosque_slug: Optional[str] = None
+    city: Optional[str] = None
+    country: Optional[str] = None
+    method: Optional[int] = 3
     fajr_adhan: Optional[str] = None
     dhuhr_adhan: Optional[str] = None
     asr_adhan: Optional[str] = None
@@ -562,7 +571,7 @@ def get_due_events():
             db.commit()
     return due
 
-# ── Mawaqit ───────────────────────────────────────────────────────────────────
+# ── Mawaqit & Prayer Settings ─────────────────────────────────────────────────
 @app.get("/api/mawaqit/settings")
 def get_mawaqit_settings():
     with get_db() as db:
@@ -570,71 +579,97 @@ def get_mawaqit_settings():
         return dict(res) if res else {}
 
 @app.post("/api/mawaqit/settings")
-def save_mawaqit_settings(settings: MawaqitSettings):
+async def save_mawaqit_settings(settings: MawaqitSettings):
     with get_db() as db:
         res = db.execute("SELECT id FROM mawaqit_settings ORDER BY id DESC LIMIT 1").fetchone()
         if res:
             db.execute('''
                 UPDATE mawaqit_settings
-                SET mosque_uuid=?, mosque_name=?, fajr_adhan=?, dhuhr_adhan=?,
-                    asr_adhan=?, maghrib_adhan=?, isha_adhan=?
+                SET mosque_uuid=?, mosque_name=?, mosque_slug=?, city=?, country=?, method=?,
+                    fajr_adhan=?, dhuhr_adhan=?, asr_adhan=?, maghrib_adhan=?, isha_adhan=?
                 WHERE id=?
-            ''', (settings.mosque_uuid, settings.mosque_name,
+            ''', (settings.mosque_uuid, settings.mosque_name, settings.mosque_slug,
+                  settings.city, settings.country, settings.method or 3,
                   settings.fajr_adhan, settings.dhuhr_adhan,
                   settings.asr_adhan, settings.maghrib_adhan,
                   settings.isha_adhan, res['id']))
         else:
             db.execute('''
                 INSERT INTO mawaqit_settings
-                (mosque_uuid, mosque_name, fajr_adhan, dhuhr_adhan, asr_adhan, maghrib_adhan, isha_adhan)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            ''', (settings.mosque_uuid, settings.mosque_name,
+                (mosque_uuid, mosque_name, mosque_slug, city, country, method,
+                 fajr_adhan, dhuhr_adhan, asr_adhan, maghrib_adhan, isha_adhan)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (settings.mosque_uuid, settings.mosque_name, settings.mosque_slug,
+                  settings.city, settings.country, settings.method or 3,
                   settings.fajr_adhan, settings.dhuhr_adhan,
                   settings.asr_adhan, settings.maghrib_adhan,
                   settings.isha_adhan))
         db.commit()
-    return {"status": "ok"}
+    sync_result = await sync_prayer_times()
+    return {"status": "ok", "sync": sync_result}
 
 @app.get("/api/mawaqit/scan")
 async def scan_nearest_mosques():
+    """Detect current city via IP geolocation and return ready-to-use location presets."""
+    import urllib.request
+    import json
+
+    city, country = "Eindhoven", "Netherlands"
     try:
-        import requests
-        from mawaqit import AsyncMawaqitClient
-        ip_req = requests.get('http://ip-api.com/json/', timeout=5)
-        ip_data = ip_req.json()
-        lat = ip_data.get('lat', 30.0444)
-        lon = ip_data.get('lon', 31.2357)
-    except Exception:
-        lat, lon = 30.0444, 31.2357
-    try:
-        EMAIL    = "mahmoud.elmohtady@gmail.com"
-        PASSWORD = "Mahmoud=2020"
-        async with AsyncMawaqitClient(username=EMAIL, password=PASSWORD,
-                                       latitude=lat, longitude=lon) as client:
-            await client.login()
-            mosques = await client.all_mosques_neighborhood()
-            return {"results": mosques}
+        def _geolocate():
+            req = urllib.request.Request("http://ip-api.com/json/", headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8", "ignore"))
+        ip_data = await asyncio.to_thread(_geolocate)
+        if ip_data.get("city"):
+            city = ip_data["city"]
+        if ip_data.get("country"):
+            country = ip_data["country"]
     except Exception as e:
-        print("Mawaqit scan error:", e)
-        return {"results": []}
+        print(f"IP geolocation fallback: {e}")
+
+    results = [
+        {
+            "uuid": f"aladhan:{city}:{country}",
+            "name": f"{city}, {country} (Aladhan Auto)",
+            "city": f"{city}, {country}",
+            "slug": "",
+            "aladhan_city": city,
+            "aladhan_country": country,
+        }
+    ]
+    if city.lower() != "eindhoven":
+        results.append({
+            "uuid": "aladhan:Eindhoven:Netherlands",
+            "name": "Eindhoven, Netherlands (Aladhan)",
+            "city": "Eindhoven, Netherlands",
+            "slug": "",
+            "aladhan_city": "Eindhoven",
+            "aladhan_country": "Netherlands",
+        })
+    return {"results": results}
 
 @app.get("/api/mawaqit/sync")
-async def sync_mawaqit_mosque(slug: str):
+async def sync_mawaqit_mosque(slug: str = "", city: Optional[str] = None, country: Optional[str] = None):
+    """Sync prayer times using a Mawaqit public mosque slug or Aladhan city/country."""
     try:
-        from mawaqit import AsyncMawaqitClient
-        EMAIL    = "mahmoud.elmohtady@gmail.com"
-        PASSWORD = "Mahmoud=2020"
-        async with AsyncMawaqitClient(username=EMAIL, password=PASSWORD) as client:
-            await client.login()
-            mosques = await client.fetch_mosques_by_keyword(slug)
-            if not mosques:
-                return {"status": "error", "message": "Mosque not found"}
-            mosque_data = mosques[0]
-            times = mosque_data.get('times')
-            if not times:
-                client.mosque = mosque_data['uuid']
-                times = await client.fetch_prayer_times()
-            return {"status": "ok", "calendar": [], "times": times}
+        res = await sync_prayer_times(
+            slug=slug.strip() if slug else None,
+            city=city,
+            country=country,
+        )
+        if res.get("status") != "ok":
+            return {"status": "error", "message": res.get("message", "Failed to sync prayer times")}
+        times_dict = res["times"]
+        ordered = [times_dict.get(label, "") for label in PRAYER_LABELS]
+        return {
+            "status": "ok",
+            "source": res.get("source"),
+            "mosque_name": res.get("mosque_name"),
+            "calendar": [],
+            "times": ordered,
+            "prayers": times_dict,
+        }
     except Exception as e:
         print("Sync error:", e)
         return {"status": "error", "message": str(e)}
@@ -691,53 +726,239 @@ async def alarm_scheduler():
 
 # ── Prayer Sync & Azan Scheduler ───────────────────────────────────────────
 PRAYER_LABELS = ["Fajr", "Shuruq", "Dhuhr", "Asr", "Maghrib", "Isha"]
-AZAN_FILES = {
-    "Fajr":    "/sounds/Azan/Fajr.mp3",
-    "Shuruq":  "/sounds/Azan/Shuruq.mp3",
-    "Dhuhr":   "/sounds/Azan/Dhuhr.mp3",
-    "Asr":     "/sounds/Azan/Asr.mp3",
-    "Maghrib": "/sounds/Azan/Maghrib.mp3",
-    "Isha":    "/sounds/Azan/Isha.mp3",
-}
+DEFAULT_CITY = os.environ.get("PRAYER_CITY", "Eindhoven")
+DEFAULT_COUNTRY = os.environ.get("PRAYER_COUNTRY", "Netherlands")
+DEFAULT_METHOD = int(os.environ.get("PRAYER_METHOD", "3"))  # 3 = Muslim World League
 
-async def sync_prayer_times():
-    """Fetch today's prayer times from Mawaqit and store in DB."""
+
+def _clean_prayer_time(val: Optional[str]) -> Optional[str]:
+    """Normalize a time string like '06:18 (CET)' -> '06:18'."""
+    if not val:
+        return None
+    import re
+    m = re.search(r"(\d{1,2}:\d{2})", str(val))
+    if not m:
+        return None
+    hh, mm = m.group(1).split(":")
+    return f"{int(hh):02d}:{int(mm):02d}"
+
+
+def _fetch_mawaqit_public(slug_or_url: str) -> Optional[dict]:
+    """
+    Fetch today's prayer times from a public Mawaqit mosque web page
+    without requiring Mawaqit account authentication.
+    Accepts either a slug ('masjid-lsayda-zayneb-caire-00000-egypt')
+    or a full Mawaqit URL ('https://mawaqit.net/en/...').
+    """
+    import urllib.request
+    import re
+    import json
+
+    raw = (slug_or_url or "").strip()
+    if not raw or raw.startswith("aladhan:"):
+        return None
+
+    if raw.startswith("http://") or raw.startswith("https://"):
+        url = raw
+    else:
+        slug = raw.strip("/").split("/")[-1]
+        url = f"https://mawaqit.net/en/{slug}"
+
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        html = resp.read().decode("utf-8", "ignore")
+
+    m = re.search(r"confData\s*=\s*(\{.*?\});", html)
+    if not m:
+        raise ValueError("Could not find confData on Mawaqit page")
+
+    conf = json.loads(m.group(1))
+    times = conf.get("times") or []
+    shuruq = _clean_prayer_time(conf.get("shuruq"))
+
+    parsed = {}
+    if isinstance(times, list) and len(times) == 5:
+        parsed = {
+            "Fajr":    _clean_prayer_time(times[0]),
+            "Shuruq":  shuruq,
+            "Dhuhr":   _clean_prayer_time(times[1]),
+            "Asr":     _clean_prayer_time(times[2]),
+            "Maghrib": _clean_prayer_time(times[3]),
+            "Isha":    _clean_prayer_time(times[4]),
+        }
+    elif isinstance(times, list) and len(times) >= 6:
+        for i, label in enumerate(PRAYER_LABELS):
+            parsed[label] = _clean_prayer_time(times[i])
+    else:
+        raise ValueError(f"Unexpected Mawaqit times format: {times}")
+
+    parsed = {k: v for k, v in parsed.items() if v}
+    if len(parsed) < 5:
+        raise ValueError(f"Incomplete Mawaqit times: {parsed}")
+
+    return {
+        "source": "mawaqit",
+        "mosque_name": conf.get("name") or raw,
+        "times": parsed,
+    }
+
+
+def _fetch_aladhan_times(city: str = DEFAULT_CITY, country: str = DEFAULT_COUNTRY, method: int = DEFAULT_METHOD) -> dict:
+    """
+    Fetch today's prayer times from the public Aladhan API (no credentials required).
+    """
+    import urllib.request
+    import urllib.parse
+    import json
+
+    today_str = datetime.now().strftime("%d-%m-%Y")
+    params = urllib.parse.urlencode({
+        "city": city,
+        "country": country,
+        "method": method,
+    })
+    url = f"https://api.aladhan.com/v1/timingsByCity/{today_str}?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "MonyHub/1.0"})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        payload = json.loads(resp.read().decode("utf-8", "ignore"))
+
+    timings = (payload.get("data") or {}).get("timings") or {}
+    mapping = {
+        "Fajr":    timings.get("Fajr"),
+        "Shuruq":  timings.get("Sunrise"),
+        "Dhuhr":   timings.get("Dhuhr"),
+        "Asr":     timings.get("Asr"),
+        "Maghrib": timings.get("Maghrib"),
+        "Isha":    timings.get("Isha"),
+    }
+    parsed = {k: _clean_prayer_time(v) for k, v in mapping.items()}
+    parsed = {k: v for k, v in parsed.items() if v}
+    if len(parsed) < 5:
+        raise ValueError(f"Incomplete Aladhan timings: {timings}")
+
+    return {
+        "source": "aladhan",
+        "mosque_name": f"{city}, {country}",
+        "times": parsed,
+    }
+
+
+def _save_prayer_times(today: str, times_dict: dict):
+    """Store today's prayer times in SQLite, preserving fired flags for already-fired prayers."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        existing = {
+            r["prayer"]: r["fired"]
+            for r in conn.execute(
+                "SELECT prayer, fired FROM prayer_times WHERE date = ?", (today,)
+            ).fetchall()
+        }
+        conn.execute("DELETE FROM prayer_times WHERE date = ?", (today,))
+        for label in PRAYER_LABELS:
+            t = times_dict.get(label)
+            if t:
+                fired = existing.get(label, 0)
+                conn.execute(
+                    "INSERT INTO prayer_times (date, prayer, time, fired) VALUES (?, ?, ?, ?)",
+                    (today, label, t, fired),
+                )
+        conn.commit()
+
+
+def _resolve_azan_file(prayer: str) -> Optional[str]:
+    """
+    Resolve the audio file to play for a prayer:
+    1. Custom ringtone configured in mawaqit_settings (fajr_adhan, dhuhr_adhan, ...)
+    2. Default /sounds/Azan/<Prayer>.mp3 (using AZAN_DIR)
+    """
+    col_map = {
+        "Fajr":    "fajr_adhan",
+        "Dhuhr":   "dhuhr_adhan",
+        "Asr":     "asr_adhan",
+        "Maghrib": "maghrib_adhan",
+        "Isha":    "isha_adhan",
+    }
+    col = col_map.get(prayer)
+    if col:
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT * FROM mawaqit_settings ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row and row[col]:
+                    custom = resolve_sound_path(row[col])
+                    if custom and os.path.exists(custom):
+                        return custom
+        except Exception as e:
+            print(f"Custom adhan lookup error: {e}")
+
+    default_path = os.path.join(AZAN_DIR, f"{prayer}.mp3")
+    if os.path.exists(default_path):
+        return default_path
+    return None
+
+
+async def sync_prayer_times(
+    slug: Optional[str] = None,
+    city: Optional[str] = None,
+    country: Optional[str] = None,
+    method: Optional[int] = None,
+) -> dict:
+    """
+    Fetch today's prayer times and store them in DB.
+    Tries public Mawaqit page first if a mosque slug is configured,
+    then falls back automatically to the zero-auth Aladhan API.
+    """
     today = datetime.now().strftime("%Y-%m-%d")
     print(f"Syncing prayer times for {today}...")
+
+    # Load saved settings as defaults
+    saved = {}
     try:
-        from mawaqit import AsyncMawaqitClient
-        EMAIL    = "mahmoud.elmohtady@gmail.com"
-        PASSWORD = "Mahmoud=2020"
-        SEARCH   = "Al-Fourqaan Eindhoven"
-
-        async with AsyncMawaqitClient(username=EMAIL, password=PASSWORD) as client:
-            await client.login()
-            mosques = await client.fetch_mosques_by_keyword(SEARCH)
-            if not mosques:
-                print("Prayer sync: mosque not found")
-                return
-            mosque_data = mosques[0]
-            times = mosque_data.get("times")
-            if not times:
-                client.mosque = mosque_data["uuid"]
-                times = await client.fetch_prayer_times()
-
-        if not isinstance(times, list) or len(times) < 6:
-            print(f"Prayer sync: unexpected times format: {times}")
-            return
-
-        # Store in DB — replace today's rows
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute("DELETE FROM prayer_times WHERE date = ?", (today,))
-            for i, label in enumerate(PRAYER_LABELS):
-                conn.execute(
-                    "INSERT INTO prayer_times (date, prayer, time, fired) VALUES (?, ?, ?, 0)",
-                    (today, label, times[i])
-                )
-        print(f"Prayer times synced: {dict(zip(PRAYER_LABELS, times[:6]))}")
-
+        with get_db() as db:
+            row = db.execute("SELECT * FROM mawaqit_settings ORDER BY id DESC LIMIT 1").fetchone()
+            if row:
+                saved = dict(row)
     except Exception as e:
-        print(f"Prayer sync error: {e}")
+        print(f"Could not read mawaqit_settings: {e}")
+
+    use_slug = slug if slug is not None else (saved.get("mosque_slug") or "")
+    use_city = city or saved.get("city") or DEFAULT_CITY
+    use_country = country or saved.get("country") or DEFAULT_COUNTRY
+    use_method = method or saved.get("method") or DEFAULT_METHOD
+
+    result = None
+    last_error = None
+
+    # 1. Try public Mawaqit page if a slug/URL is configured
+    if use_slug and not use_slug.startswith("aladhan:"):
+        try:
+            result = await asyncio.to_thread(_fetch_mawaqit_public, use_slug)
+        except Exception as e:
+            last_error = f"Mawaqit error: {e}"
+            print(f"Mawaqit public fetch failed ({use_slug}): {e}. Falling back to Aladhan API...")
+
+    # 2. Fallback / primary: Aladhan API (always works, no auth needed)
+    if not result:
+        try:
+            result = await asyncio.to_thread(_fetch_aladhan_times, use_city, use_country, int(use_method))
+        except Exception as e:
+            last_error = f"Aladhan error: {e}"
+            print(f"Prayer sync error (Aladhan): {e}")
+
+    if not result:
+        return {"status": "error", "message": last_error or "Failed to fetch prayer times"}
+
+    _save_prayer_times(today, result["times"])
+    print(f"Prayer times synced ({result['source']} - {result['mosque_name']}): {result['times']}")
+    return {
+        "status": "ok",
+        "source": result["source"],
+        "mosque_name": result["mosque_name"],
+        "date": today,
+        "times": result["times"],
+    }
 
 
 async def prayer_scheduler():
@@ -758,12 +979,13 @@ async def prayer_scheduler():
 
             for row in rows:
                 prayer = row["prayer"]
-                azan   = AZAN_FILES.get(prayer)
-                print(f"Azan time: {prayer} at {current_time}")
+                azan   = _resolve_azan_file(prayer)
+                print(f"Azan time: {prayer} at {current_time} -> {azan}")
 
                 # Mark as fired before playing
                 with sqlite3.connect(DB_PATH) as conn:
                     conn.execute("UPDATE prayer_times SET fired = 1 WHERE id = ?", (row["id"],))
+                    conn.commit()
 
                 # PRIORITY: preempt everything, play azan to completion, then resume
                 if azan and os.path.exists(azan):
@@ -771,25 +993,32 @@ async def prayer_scheduler():
                         target=play_azan_and_resume, args=(azan,), daemon=True
                     ).start()
                 else:
-                    print(f"Azan file not found: {azan}")
+                    print(f"Azan file not found for {prayer}: {azan}")
 
         except Exception as e:
             print(f"Prayer scheduler error: {e}")
 
-        await asyncio.sleep(60 - datetime.now().second)
+        await asyncio.sleep(max(1, 60 - datetime.now().second))
 
 
 async def daily_prayer_sync():
-    """Sync prayer times at startup, then re-sync every day at midnight."""
-    await sync_prayer_times()     # immediate sync on startup
+    """Sync prayer times at startup (with retry if offline), then re-sync every day just after midnight."""
     while True:
-        now = datetime.now()
-        # Seconds until next midnight
-        seconds_to_midnight = ((24 - now.hour - 1) * 3600
-                               + (60 - now.minute - 1) * 60
-                               + (60 - now.second))
-        await asyncio.sleep(seconds_to_midnight)
-        await sync_prayer_times()
+        res = await sync_prayer_times()
+        if res.get("status") == "ok":
+            now = datetime.now()
+            # Seconds until 00:00:05 next day
+            seconds_to_midnight = (
+                (24 - now.hour - 1) * 3600
+                + (60 - now.minute - 1) * 60
+                + (60 - now.second)
+                + 5
+            )
+            await asyncio.sleep(max(60, seconds_to_midnight))
+        else:
+            # Retry in 2 minutes if network/API was temporarily unavailable
+            print("Prayer sync failed, retrying in 120s...")
+            await asyncio.sleep(120)
 
 async def event_scheduler():
     """Background task: wakes every minute, fires any due event, plays sound or TTS."""
@@ -830,7 +1059,7 @@ async def event_scheduler():
 
 # ── Prayer API ─────────────────────────────────────────────────────────────────
 @app.get("/api/prayers")
-def get_prayers():
+async def get_prayers():
     today = datetime.now().strftime("%Y-%m-%d")
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -838,13 +1067,17 @@ def get_prayers():
             "SELECT prayer, time FROM prayer_times WHERE date = ? ORDER BY time",
             (today,)
         ).fetchall()
+    if not rows:
+        res = await sync_prayer_times()
+        if res.get("status") == "ok":
+            return res["times"]
+        return {}
     return {r["prayer"]: r["time"] for r in rows}
 
 @app.post("/api/prayers/sync")
 async def trigger_prayer_sync():
-    """Manual re-sync button."""
-    asyncio.create_task(sync_prayer_times())
-    return {"status": "syncing"}
+    """Manual re-sync button — awaits sync and returns updated prayer times."""
+    return await sync_prayer_times()
 
 # ── Serve frontend ───────────────────────────────────────────────────────
 if os.path.exists("/app/static"):
