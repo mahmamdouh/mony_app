@@ -89,6 +89,16 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def no_cache_app_shell(request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    # index.html must always revalidate so the kiosk picks up new builds; hashed /assets/ may cache.
+    if not path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 # ── Database ─────────────────────────────────────────────────────────────────
 if os.path.exists("/data") or os.environ.get("IN_DOCKER"):
     DB_PATH = "/data/mony.db"
