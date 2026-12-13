@@ -1,0 +1,2 @@
+*.sh text eol=lf
+asound.conf text eol=lf

@@ -28,6 +28,8 @@ services:
       - PRAYER_COUNTRY=${PRAYER_COUNTRY:-Netherlands}
       - WEATHER_LAT=${WEATHER_LAT:-51.4416}
       - WEATHER_LON=${WEATHER_LON:-5.4697}
+      - AUDIO_CARD=${AUDIO_CARD:-D188A}
+      - HUB_PUBLIC_URL=${HUB_PUBLIC_URL:-http://192.168.2.5}
     networks:
       - family
 

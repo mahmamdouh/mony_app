@@ -1,21 +1,39 @@
 export const RADIO_STATIONS = [
-  { name: 'Quran Kareem Radio (Cairo)', location: 'Cairo, Egypt', url: 'https://n03.radiojar.com/8s5u5tpdtwzuv' },
-  { name: 'Quran Kareem Radio 2 (Cairo)', location: 'Cairo, Egypt', url: 'http://n0a.radiojar.com/8s5u5tpdtwzuv' },
-  { name: 'Radio 9090 FM', location: 'Cairo, Egypt', url: 'https://9090streaming.mobtada.com/9090FMEGYPT' },
-  { name: 'BBC Arabic', location: 'London, UK', url: 'http://stream.live.vc.bbcmedia.co.uk/bbc_arabic_radio' },
+  {
+    id: 'quran-cairo',
+    nameAr: 'إذاعة القرآن الكريم',
+    nameEn: 'Holy Quran Radio',
+    placeAr: 'القاهرة',
+    placeEn: 'Cairo',
+    url: 'https://n03.radiojar.com/8s5u5tpdtwzuv',
+  },
+  {
+    id: 'quran-cairo-2',
+    nameAr: 'القرآن الكريم – بث ٢',
+    nameEn: 'Holy Quran Radio 2',
+    placeAr: 'القاهرة',
+    placeEn: 'Cairo',
+    url: 'http://n0a.radiojar.com/8s5u5tpdtwzuv',
+  },
+  {
+    id: '9090',
+    nameAr: 'راديو 9090',
+    nameEn: '9090 FM',
+    placeAr: 'القاهرة',
+    placeEn: 'Cairo',
+    url: 'https://9090streaming.mobtada.com/9090FMEGYPT',
+  },
+  {
+    id: 'bbc-arabic',
+    nameAr: 'بي بي سي عربي',
+    nameEn: 'BBC Arabic',
+    placeAr: 'لندن',
+    placeEn: 'London',
+    url: 'http://stream.live.vc.bbcmedia.co.uk/bbc_arabic_radio',
+  },
 ];
 
-export const PRAYER_LABELS = [
-  { id: 'Fajr', ar: 'الفجر' },
-  { id: 'Shuruq', ar: 'الشروق' },
-  { id: 'Dhuhr', ar: 'الظهر' },
-  { id: 'Asr', ar: 'العصر' },
-  { id: 'Maghrib', ar: 'المغرب' },
-  { id: 'Isha', ar: 'العشاء' },
-];
-
-export const IDLE_MS_DEFAULT = 60_000;
-export const IDLE_KEY = 'elmohtady_idle_ms';
+export const LANG_KEY = 'elmohtady_lang';
 
 export const KIDS_APPS = [
   { id: 'gcompris', nameEn: 'GCompris', nameAr: 'جي كومبريس', kind: 'native', port: null, color: '#FF6B35' },

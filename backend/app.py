@@ -139,6 +139,12 @@ def init_db():
                 fired   BOOLEAN DEFAULT 0
             )
         ''')
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS hub_settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT
+            )
+        ''')
 
     # Graceful column migrations for existing DBs
     migrations = [
@@ -196,6 +202,10 @@ ADHIKR_DIR = os.path.join(SOUNDS_BASE, "Adhkar")
 HADITH_DIR = os.path.join(SOUNDS_BASE, "Hadith")
 
 
+AUDIO_CARD = os.environ.get("AUDIO_CARD", "D188A")
+VLC_LOG = os.path.join(DATA_BASE, "cache", "vlc.log")
+
+
 def kill_current():
     global current_process, current_playing_state
     with process_lock:
@@ -208,15 +218,31 @@ def kill_current():
         current_process = None
     current_playing_state = {"type": "none", "data": None}
 
-def play_file_bg(path: str):
+def _vlc_base(play_and_exit: bool = False) -> list:
+    """cvlc args forced onto the default ALSA device (see /etc/asound.conf)."""
+    cmd = ["cvlc", "--aout=alsa", "--alsa-audio-device=default", "--no-video"]
+    if play_and_exit:
+        cmd.append("--play-and-exit")
+    return cmd
+
+
+def _spawn_vlc(cmd: list) -> subprocess.Popen:
+    """Start VLC with stderr captured to /data/cache/vlc.log for diagnostics."""
+    try:
+        os.makedirs(os.path.dirname(VLC_LOG), exist_ok=True)
+        log = open(VLC_LOG, "w", encoding="utf-8", errors="ignore")
+    except OSError:
+        log = subprocess.DEVNULL
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
+
+
+def play_file_bg(path: str, label: Optional[str] = None):
     global current_process, current_playing_state
     kill_current()
-    current_playing_state = {"type": "song", "data": path}
-    cmd = ["cvlc", "--play-and-exit", "--quiet", path]
+    current_playing_state = {"type": "song", "data": path, "label": label or os.path.basename(path)}
+    cmd = _vlc_base(play_and_exit=True) + [path]
     with process_lock:
-        current_process = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
+        current_process = _spawn_vlc(cmd)
 
 def play_tts_bg(text: str):
     """Generate and play TTS using edge-tts, falling back to espeak-ng."""
@@ -242,19 +268,26 @@ def play_tts_bg(text: str):
     if os.path.exists(file_path):
         play_file_bg(file_path)
 
-def stream_url_bg(url: str, kind: str = "radio"):
+def stream_url_bg(url: str, kind: str = "radio", label: Optional[str] = None, meta: Optional[dict] = None):
     global current_process, current_playing_state
     kill_current()
-    current_playing_state = {"type": kind, "data": url}
-    cmd = ["cvlc", "--quiet", url]
+    current_playing_state = {"type": kind, "data": url, "label": label, **(meta or {})}
+    cmd = _vlc_base(play_and_exit=(kind == "quran")) + [url]
     with process_lock:
-        current_process = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
+        current_process = _spawn_vlc(cmd)
 
 
-def stream_radio_bg(url: str):
-    stream_url_bg(url, "radio")
+def stream_radio_bg(url: str, label: Optional[str] = None):
+    stream_url_bg(url, "radio", label)
+
+
+def playback_state() -> dict:
+    """Current playback, reset to idle once the VLC process has exited on its own."""
+    global current_playing_state
+    proc = current_process
+    if current_playing_state.get("type") not in ("none", "azan") and (proc is None or proc.poll() is not None):
+        current_playing_state = {"type": "none", "data": None}
+    return current_playing_state
 
 def play_azan_and_resume(azan_path: str):
     """
@@ -277,12 +310,12 @@ def play_azan_and_resume(azan_path: str):
             except subprocess.TimeoutExpired:
                 current_process.kill()
         current_process = None
-    current_playing_state = {"type": "azan", "data": azan_path}
+    current_playing_state = {"type": "azan", "data": azan_path, "label": os.path.splitext(os.path.basename(azan_path))[0]}
 
     # 3. Play Azan and WAIT (blocking) until it finishes
-    cmd = ["cvlc", "--play-and-exit", "--quiet", azan_path]
+    cmd = _vlc_base(play_and_exit=True) + [azan_path]
     with process_lock:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = _spawn_vlc(cmd)
         current_process = proc
     proc.wait()  # block here until Azan MP3 ends
 
@@ -291,10 +324,11 @@ def play_azan_and_resume(azan_path: str):
 
     # 4. Resume previous playback
     if prev["type"] in ("radio", "quran") and prev["data"]:
-        stream_url_bg(prev["data"], prev["type"])
+        meta = {k: v for k, v in prev.items() if k not in ("type", "data", "label")}
+        stream_url_bg(prev["data"], prev["type"], prev.get("label"), meta)
     elif prev["type"] == "song" and prev["data"]:
         if os.path.exists(prev["data"]):
-            play_file_bg(prev["data"])
+            play_file_bg(prev["data"], prev.get("label"))
 
 
 def resolve_sound_path(sound_file: str) -> Optional[str]:
@@ -327,6 +361,7 @@ def resolve_sound_path(sound_file: str) -> Optional[str]:
 class RadioRequest(BaseModel):
     url: str
     action: str  # play | pause/stop
+    name: Optional[str] = None
 
 class SongPlayRequest(BaseModel):
     filename: str
@@ -391,14 +426,15 @@ def test_speaker():
         files = [f for f in os.listdir(INTRO_DIR) if f.endswith(('.mp3', '.wav'))]
     if files:
         threading.Thread(target=play_file_bg,
-                         args=(os.path.join(INTRO_DIR, files[0]),)).start()
-    else:
-        def _speak():
-            kill_current()
-            subprocess.run(["espeak-ng", "Mony is online!"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        threading.Thread(target=_speak).start()
-    return {"status": "ok"}
+                         args=(os.path.join(INTRO_DIR, sorted(files)[0]),)).start()
+        return {"status": "ok", "method": "intro"}
+
+    def _tone():
+        kill_current()
+        subprocess.run(["speaker-test", "-D", "default", "-t", "sine", "-f", "660", "-l", "1", "-c", "2"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    threading.Thread(target=_tone, daemon=True).start()
+    return {"status": "ok", "method": "tone"}
 
 # ── Radio ─────────────────────────────────────────────────────────────────────
 @app.post("/api/radio")
@@ -407,7 +443,7 @@ def radio_control(req: RadioRequest):
         kill_current()
         return {"status": "stopped"}
     if req.action == "play" and req.url:
-        threading.Thread(target=stream_radio_bg, args=(req.url,)).start()
+        threading.Thread(target=stream_radio_bg, args=(req.url, req.name)).start()
     return {"status": "ok"}
 
 # ── Music / Songs ─────────────────────────────────────────────────────────────
@@ -478,24 +514,50 @@ def launch_gcompris():
         return {"status": "error", "message": str(e)}
 
 # ── Volume ────────────────────────────────────────────────────────────────────
+def _mixer_candidates():
+    """(card args, control) pairs: the USB speaker by name first, then card defaults."""
+    out = []
+    for card in ([["-c", AUDIO_CARD]] if AUDIO_CARD else []) + [[]]:
+        for control in ("PCM", "Master", "Speaker"):
+            out.append((card, control))
+    return out
+
+
+def _read_volume() -> dict:
+    import re
+    for card, control in _mixer_candidates():
+        try:
+            res = subprocess.run(["amixer", "-M", *card, "sget", control], capture_output=True, text=True, timeout=3)
+            m = re.search(r'\[(\d+)%\]', res.stdout or "")
+            if res.returncode == 0 and m:
+                muted = "[off]" in (res.stdout or "")
+                return {"level": int(m.group(1)), "muted": muted, "control": control,
+                        "card": card[1] if card else "default"}
+        except Exception:
+            continue
+    return {"level": 50, "muted": False, "control": None, "card": None}
+
+
 @app.get("/api/volume")
 def get_volume():
-    try:
-        import re
-        res = subprocess.run(["amixer", "sget", "PCM"], capture_output=True, text=True)
-        m = re.search(r'\[(\d+)%\]', res.stdout)
-        if m:
-            return {"level": int(m.group(1))}
-    except Exception:
-        pass
-    return {"level": 50}
+    return _read_volume()
 
 @app.post("/api/volume")
 def set_volume(req: VolumeRequest):
     level = max(0, min(100, req.level))
-    subprocess.run(["amixer", "sset", "PCM", f"{level}%"],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return {"status": "ok", "level": level}
+    for card, control in _mixer_candidates():
+        try:
+            res = subprocess.run(["amixer", "-M", *card, "sset", control, f"{level}%", "unmute"],
+                                 capture_output=True, text=True, timeout=3)
+            if res.returncode != 0:
+                res = subprocess.run(["amixer", "-M", *card, "sset", control, f"{level}%"],
+                                     capture_output=True, text=True, timeout=3)
+            if res.returncode == 0:
+                return {"status": "ok", "level": level, "control": control,
+                        "card": card[1] if card else "default"}
+        except Exception:
+            continue
+    return {"status": "error", "level": level, "message": "No mixer control responded"}
 
 @app.post("/api/tts")
 def play_tts_endpoint(req: TTSRequest):
@@ -737,6 +799,21 @@ DEFAULT_CITY = os.environ.get("PRAYER_CITY", "Eindhoven")
 DEFAULT_COUNTRY = os.environ.get("PRAYER_COUNTRY", "Netherlands")
 DEFAULT_METHOD = int(os.environ.get("PRAYER_METHOD", "3"))  # 3 = Muslim World League
 
+MOSQUES = [
+    {
+        "id": "arrahmaan",
+        "slug": "moskee-arrahmaan-eindhoven-eindhoven-5612bt-netherlands",
+        "nameAr": "مسجد الرحمن – أيندهوفن",
+        "nameEn": "Moskee Arrahmaan Eindhoven",
+    },
+    {
+        "id": "fourqaan",
+        "slug": "al-fourqaan-moskee-eindhoven-eindhoven-5622-al-netherlands",
+        "nameAr": "مسجد الفرقان – أيندهوفن",
+        "nameEn": "Al-Fourqaan Moskee Eindhoven",
+    },
+]
+
 
 def _clean_prayer_time(val: Optional[str]) -> Optional[str]:
     """Normalize a time string like '06:18 (CET)' -> '06:18'."""
@@ -765,23 +842,34 @@ def _fetch_mawaqit_public(slug_or_url: str) -> Optional[dict]:
     if not raw or raw.startswith("aladhan:"):
         return None
 
-    if raw.startswith("http://") or raw.startswith("https://"):
-        url = raw
-    else:
-        slug = raw.strip("/").split("/")[-1]
-        url = f"https://mawaqit.net/en/{slug}"
-
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        html = resp.read().decode("utf-8", "ignore")
-
-    m = re.search(r"confData\s*=\s*(\{.*?\});", html)
-    if not m:
+    slug = raw.rstrip("/").split("/")[-1]
+    conf = None
+    for url in (f"https://mawaqit.net/en/m/{slug}", f"https://mawaqit.net/en/{slug}"):
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                html = resp.read().decode("utf-8", "ignore")
+        except urllib.error.HTTPError:
+            continue
+        m = re.search(r"confData\s*=\s*(\{.*?\});", html)
+        if m:
+            conf = json.loads(m.group(1))
+            break
+    if conf is None:
         raise ValueError("Could not find confData on Mawaqit page")
 
-    conf = json.loads(m.group(1))
+    now = datetime.now()
     times = conf.get("times") or []
     shuruq = _clean_prayer_time(conf.get("shuruq"))
+
+    # The page's "times" follow Mawaqit's server date; the calendar is indexed by our local date.
+    try:
+        day_row = conf["calendar"][now.month - 1][str(now.day)]
+        if isinstance(day_row, list) and len(day_row) >= 6:
+            shuruq = _clean_prayer_time(day_row[1])
+            times = [day_row[0]] + day_row[2:6]
+    except (KeyError, IndexError, TypeError):
+        pass
 
     parsed = {}
     if isinstance(times, list) and len(times) == 5:
@@ -803,10 +891,27 @@ def _fetch_mawaqit_public(slug_or_url: str) -> Optional[dict]:
     if len(parsed) < 5:
         raise ValueError(f"Incomplete Mawaqit times: {parsed}")
 
+    iqama = {}
+    try:
+        offsets = conf["iqamaCalendar"][now.month - 1][str(now.day)]
+        for name, off in zip(["Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"], offsets):
+            base = parsed.get(name)
+            off = str(off).strip()
+            if off.startswith("+") and base:
+                hh, mm = [int(x) for x in base.split(":")]
+                t = datetime(2000, 1, 1, hh, mm) + timedelta(minutes=int(off[1:] or 0))
+                iqama[name] = t.strftime("%H:%M")
+            elif _clean_prayer_time(off):
+                iqama[name] = _clean_prayer_time(off)
+    except (KeyError, IndexError, TypeError, ValueError):
+        pass
+
     return {
         "source": "mawaqit",
         "mosque_name": conf.get("name") or raw,
         "times": parsed,
+        "iqama": iqama,
+        "jumua": _clean_prayer_time(conf.get("jumua")),
     }
 
 
@@ -930,7 +1035,12 @@ async def sync_prayer_times(
     except Exception as e:
         print(f"Could not read mawaqit_settings: {e}")
 
-    use_slug = slug if slug is not None else (saved.get("mosque_slug") or "")
+    if slug is not None:
+        use_slug = slug
+    elif saved:
+        use_slug = saved.get("mosque_slug") or ""
+    else:
+        use_slug = MOSQUES[0]["slug"]
     use_city = city or saved.get("city") or DEFAULT_CITY
     use_country = country or saved.get("country") or DEFAULT_COUNTRY
     use_method = method or saved.get("method") or DEFAULT_METHOD
@@ -958,6 +1068,17 @@ async def sync_prayer_times(
         return {"status": "error", "message": last_error or "Failed to fetch prayer times"}
 
     _save_prayer_times(today, result["times"])
+    _last_prayer_sync.update({
+        "source": result.get("source"),
+        "mosque_name": result.get("mosque_name"),
+        "city": use_city,
+        "country": use_country,
+        "mosque_slug": use_slug or None,
+        "synced_at": datetime.now().isoformat(),
+        "date": today,
+        "iqama": result.get("iqama") or {},
+        "jumua": result.get("jumua"),
+    })
     print(f"Prayer times synced ({result['source']} - {result['mosque_name']}): {result['times']}")
     return {
         "status": "ok",
@@ -1095,18 +1216,37 @@ WMO_AR = {
     0: "صافي", 1: "غالباً صافي", 2: "غائم جزئياً", 3: "غائم",
     45: "ضباب", 48: "ضباب متجمد", 51: "رذاذ خفيف", 53: "رذاذ", 55: "رذاذ كثيف",
     61: "مطر خفيف", 63: "مطر", 65: "مطر غزير", 71: "ثلج خفيف", 73: "ثلج", 75: "ثلج كثيف",
-    80: "زخات مطر", 81: "زخات", 82: "زخات غزيرة", 95: "عاصفة رعدية",
+    56: "رذاذ متجمد", 57: "رذاذ متجمد كثيف", 66: "مطر متجمد", 67: "مطر متجمد غزير", 77: "حبيبات ثلج",
+    80: "زخات مطر", 81: "زخات", 82: "زخات غزيرة", 85: "زخات ثلج", 86: "زخات ثلج كثيفة",
+    95: "عاصفة رعدية", 96: "عاصفة رعدية مع برد", 99: "عاصفة رعدية مع برد كثيف",
 }
 WMO_EN = {
     0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Overcast",
     45: "Fog", 48: "Rime fog", 51: "Light drizzle", 53: "Drizzle", 55: "Dense drizzle",
     61: "Light rain", 63: "Rain", 65: "Heavy rain", 71: "Light snow", 73: "Snow", 75: "Heavy snow",
-    80: "Rain showers", 81: "Showers", 82: "Heavy showers", 95: "Thunderstorm",
+    56: "Freezing drizzle", 57: "Dense freezing drizzle", 66: "Freezing rain", 67: "Heavy freezing rain",
+    77: "Snow grains", 80: "Rain showers", 81: "Showers", 82: "Heavy showers", 85: "Snow showers",
+    86: "Heavy snow showers", 95: "Thunderstorm", 96: "Thunderstorm with hail", 99: "Severe hailstorm",
+}
+
+WEATHER_TTL = int(os.environ.get("WEATHER_TTL", "600"))
+HUB_DEFAULTS = {
+    "language": "ar",
+    "mosque": MOSQUES[0]["id"],
+    "publicUrl": os.environ.get("HUB_PUBLIC_URL", ""),
 }
 
 _hijri_cache = {"date": None, "data": {}}
 _weather_cache = {"ts": 0.0, "data": {}}
-_quran_cache = {"ts": 0.0, "reciters": [], "surahs": []}
+_quran_cache: dict = {}
+_last_prayer_sync = {
+    "source": None,
+    "mosque_name": None,
+    "city": None,
+    "country": None,
+    "mosque_slug": None,
+    "synced_at": None,
+}
 
 KIDS_APPS = [
     {"id": "gcompris", "nameEn": "GCompris", "nameAr": "جي كومبريس", "kind": "native", "port": None, "color": "#FF6B35"},
@@ -1190,25 +1330,66 @@ def _fetch_hijri(today: str) -> dict:
 
 def _fetch_weather() -> dict:
     now_ts = time_module.time()
-    if _weather_cache["data"] and now_ts - _weather_cache["ts"] < 900:
+    if _weather_cache["data"] and now_ts - _weather_cache["ts"] < WEATHER_TTL:
         return _weather_cache["data"]
     try:
         qs = urllib.parse.urlencode({
             "latitude": WEATHER_LAT,
             "longitude": WEATHER_LON,
-            "current": "temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m",
+            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,"
+                       "weather_code,is_day,precipitation",
+            "hourly": "temperature_2m,weather_code,precipitation_probability,is_day",
+            "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,"
+                     "sunrise,sunset",
+            "forecast_days": 5,
             "timezone": "auto",
         })
         payload = _http_json(f"https://api.open-meteo.com/v1/forecast?{qs}")
         cur = payload.get("current") or {}
         code = int(cur.get("weather_code") or 0)
+
+        hourly = payload.get("hourly") or {}
+        h_times = hourly.get("time") or []
+        cur_hour = (cur.get("time") or "")[:13]
+        start = next((i for i, t in enumerate(h_times) if t[:13] >= cur_hour), 0) + 1
+        hours = [
+            {
+                "time": h_times[i][11:16],
+                "temperature": hourly["temperature_2m"][i],
+                "code": hourly["weather_code"][i],
+                "precip": (hourly.get("precipitation_probability") or [None] * len(h_times))[i],
+                "isDay": bool(hourly["is_day"][i]),
+            }
+            for i in range(start, min(start + 8, len(h_times)))
+        ]
+
+        daily = payload.get("daily") or {}
+        days = [
+            {
+                "date": d,
+                "code": daily["weather_code"][i],
+                "max": daily["temperature_2m_max"][i],
+                "min": daily["temperature_2m_min"][i],
+                "precip": (daily.get("precipitation_probability_max") or [None] * 9)[i],
+            }
+            for i, d in enumerate(daily.get("time") or [])
+        ]
+
         result = {
             "temperature": cur.get("temperature_2m"),
+            "feelsLike": cur.get("apparent_temperature"),
             "humidity": cur.get("relative_humidity_2m"),
             "wind": cur.get("wind_speed_10m"),
+            "precipitation": cur.get("precipitation"),
+            "isDay": bool(cur.get("is_day", 1)),
             "code": code,
             "descriptionEn": WMO_EN.get(code, "Weather"),
             "descriptionAr": WMO_AR.get(code, "الطقس"),
+            "sunrise": ((daily.get("sunrise") or [""])[0] or "")[11:16],
+            "sunset": ((daily.get("sunset") or [""])[0] or "")[11:16],
+            "hourly": hours,
+            "daily": days,
+            "updatedAt": datetime.now().strftime("%H:%M"),
             "lat": WEATHER_LAT,
             "lon": WEATHER_LON,
         }
@@ -1220,17 +1401,20 @@ def _fetch_weather() -> dict:
         return _weather_cache["data"] or {}
 
 
-def _load_quran_lists(force: bool = False):
+def _load_quran_lists(force: bool = False, lang: str = "ar"):
+    api_lang = "eng" if lang == "en" else "ar"
+    cache = _quran_cache.setdefault(api_lang, {"ts": 0.0, "reciters": [], "surahs": []})
     now_ts = time_module.time()
-    if not force and _quran_cache["reciters"] and now_ts - _quran_cache["ts"] < 21600:
-        return _quran_cache
+    if not force and cache["reciters"] and now_ts - cache["ts"] < 21600:
+        return cache
     cache_dir = os.path.join(DATA_BASE, "cache")
     os.makedirs(cache_dir, exist_ok=True)
-    reciters_path = os.path.join(cache_dir, "quran_reciters.json")
-    surahs_path = os.path.join(cache_dir, "quran_surahs.json")
+    suffix = "" if api_lang == "ar" else f"_{api_lang}"
+    reciters_path = os.path.join(cache_dir, f"quran_reciters{suffix}.json")
+    surahs_path = os.path.join(cache_dir, f"quran_surahs{suffix}.json")
     reciters, surahs = [], []
     try:
-        reciters_raw = _http_json("https://mp3quran.net/api/v3/reciters?language=ar")
+        reciters_raw = _http_json(f"https://mp3quran.net/api/v3/reciters?language={api_lang}")
         reciters = reciters_raw.get("reciters") or []
         with open(reciters_path, "w", encoding="utf-8") as f:
             json.dump(reciters, f, ensure_ascii=False)
@@ -1240,7 +1424,7 @@ def _load_quran_lists(force: bool = False):
             with open(reciters_path, encoding="utf-8") as f:
                 reciters = json.load(f)
     try:
-        surahs_raw = _http_json("https://mp3quran.net/api/v3/suwar?language=ar")
+        surahs_raw = _http_json(f"https://mp3quran.net/api/v3/suwar?language={api_lang}")
         surahs = surahs_raw.get("suwar") or []
         with open(surahs_path, "w", encoding="utf-8") as f:
             json.dump(surahs, f, ensure_ascii=False)
@@ -1249,10 +1433,8 @@ def _load_quran_lists(force: bool = False):
         if os.path.exists(surahs_path):
             with open(surahs_path, encoding="utf-8") as f:
                 surahs = json.load(f)
-    _quran_cache["ts"] = now_ts
-    _quran_cache["reciters"] = reciters
-    _quran_cache["surahs"] = surahs
-    return _quran_cache
+    cache.update({"ts": now_ts, "reciters": reciters, "surahs": surahs})
+    return cache
 
 
 def _quran_audio_url(reciter_id: str, surah: int) -> Optional[str]:
@@ -1287,6 +1469,37 @@ async def _todays_prayers() -> dict:
     return res.get("times") or {}
 
 
+def _prayer_source_payload() -> dict:
+    if _last_prayer_sync.get("source"):
+        return dict(_last_prayer_sync)
+    try:
+        with get_db() as db:
+            row = db.execute("SELECT * FROM mawaqit_settings ORDER BY id DESC LIMIT 1").fetchone()
+            if row:
+                row = dict(row)
+                slug = row.get("mosque_slug") or ""
+                city = row.get("city") or DEFAULT_CITY
+                country = row.get("country") or DEFAULT_COUNTRY
+                return {
+                    "source": "mawaqit" if slug and not str(slug).startswith("aladhan:") else "aladhan",
+                    "mosque_name": row.get("mosque_name") or (f"{city}, {country}" if city else None),
+                    "city": city,
+                    "country": country,
+                    "mosque_slug": slug or None,
+                    "synced_at": None,
+                }
+    except Exception:
+        pass
+    return {
+        "source": "aladhan",
+        "mosque_name": f"{DEFAULT_CITY}, {DEFAULT_COUNTRY}",
+        "city": DEFAULT_CITY,
+        "country": DEFAULT_COUNTRY,
+        "mosque_slug": None,
+        "synced_at": None,
+    }
+
+
 @app.get("/api/now")
 async def hub_now():
     now = datetime.now()
@@ -1315,11 +1528,80 @@ async def hub_now():
         },
         "hijri": _fetch_hijri(today),
         "prayers": prayers,
+        "iqama": _last_prayer_sync.get("iqama") if _last_prayer_sync.get("date") == today else {},
+        "jumua": _last_prayer_sync.get("jumua"),
         "nextPrayer": _next_prayer_payload(prayers),
-        "weather": _fetch_weather(),
-        "audio": current_playing_state,
+        "prayerSource": _prayer_source_payload(),
+        "weather": await asyncio.to_thread(_fetch_weather),
+        "audio": playback_state(),
+        "settings": _hub_settings(),
+        "mosques": MOSQUES,
         "app": "Elmohtady Family",
     }
+
+
+def _hub_settings() -> dict:
+    out = dict(HUB_DEFAULTS)
+    try:
+        with get_db() as db:
+            for row in db.execute("SELECT key, value FROM hub_settings").fetchall():
+                out[row["key"]] = row["value"]
+    except Exception as e:
+        print(f"hub_settings read error: {e}")
+    return out
+
+
+def _save_hub_setting(key: str, value: str):
+    with get_db() as db:
+        db.execute("INSERT OR REPLACE INTO hub_settings (key, value) VALUES (?, ?)", (key, value))
+        db.commit()
+
+
+class HubSettingsRequest(BaseModel):
+    language: Optional[str] = None
+
+
+class MosqueSelectRequest(BaseModel):
+    id: str
+
+
+@app.get("/api/hub/settings")
+def get_hub_settings():
+    return _hub_settings()
+
+
+@app.post("/api/hub/settings")
+def save_hub_settings(req: HubSettingsRequest):
+    if req.language:
+        if req.language not in ("ar", "en"):
+            raise HTTPException(status_code=400, detail="language must be 'ar' or 'en'")
+        _save_hub_setting("language", req.language)
+    return _hub_settings()
+
+
+@app.get("/api/mosques")
+def list_mosques():
+    return {"mosques": MOSQUES, "selected": _hub_settings().get("mosque")}
+
+
+@app.post("/api/mosques/select")
+async def select_mosque(req: MosqueSelectRequest):
+    mosque = next((m for m in MOSQUES if m["id"] == req.id), None)
+    if not mosque:
+        raise HTTPException(status_code=404, detail="Unknown mosque")
+    _save_hub_setting("mosque", mosque["id"])
+    with get_db() as db:
+        row = db.execute("SELECT id FROM mawaqit_settings ORDER BY id DESC LIMIT 1").fetchone()
+        if row:
+            db.execute("UPDATE mawaqit_settings SET mosque_slug=?, mosque_name=? WHERE id=?",
+                       (mosque["slug"], mosque["nameEn"], row["id"]))
+        else:
+            db.execute("INSERT INTO mawaqit_settings (mosque_slug, mosque_name, city, country, method) "
+                       "VALUES (?, ?, ?, ?, ?)",
+                       (mosque["slug"], mosque["nameEn"], DEFAULT_CITY, DEFAULT_COUNTRY, DEFAULT_METHOD))
+        db.commit()
+    res = await sync_prayer_times(slug=mosque["slug"])
+    return {"status": res.get("status"), "mosque": mosque, "sync": res}
 
 
 @app.get("/api/weather")
@@ -1339,7 +1621,16 @@ def list_kids_apps():
 
 @app.get("/api/audio/status")
 def audio_status():
-    return current_playing_state
+    return {**playback_state(), "volume": _read_volume()}
+
+
+@app.get("/api/audio/log")
+def audio_log():
+    try:
+        with open(VLC_LOG, encoding="utf-8", errors="ignore") as f:
+            return {"log": f.read()[-4000:]}
+    except OSError:
+        return {"log": ""}
 
 
 class QuranPlayRequest(BaseModel):
@@ -1349,8 +1640,8 @@ class QuranPlayRequest(BaseModel):
 
 
 @app.get("/api/quran/reciters")
-def quran_reciters():
-    lists = _load_quran_lists()
+def quran_reciters(lang: str = "ar"):
+    lists = _load_quran_lists(lang=lang)
     out = []
     for reciter in lists["reciters"]:
         moshafs = reciter.get("moshaf") or []
@@ -1366,8 +1657,8 @@ def quran_reciters():
 
 
 @app.get("/api/quran/surahs")
-def quran_surahs():
-    lists = _load_quran_lists()
+def quran_surahs(lang: str = "ar"):
+    lists = _load_quran_lists(lang=lang)
     return [
         {
             "id": s.get("id"),
@@ -1396,8 +1687,28 @@ def quran_play(req: QuranPlayRequest):
     url = _quran_audio_url(req.reciter_id, req.surah)
     if not url:
         raise HTTPException(status_code=404, detail="Audio not found")
-    threading.Thread(target=stream_url_bg, args=(url, "quran"), daemon=True).start()
+    threading.Thread(target=_play_quran_continuous, args=(str(req.reciter_id), int(req.surah)), daemon=True).start()
     return {"status": "playing", "url": url, "reciter_id": req.reciter_id, "surah": req.surah}
+
+
+def _play_quran_continuous(reciter_id: str, surah: int):
+    """Play a surah, then advance to the next one when it ends naturally."""
+    while True:
+        url = _quran_audio_url(reciter_id, surah)
+        lists = _load_quran_lists()
+        reciter_name = next((r.get("name") for r in lists["reciters"] if str(r.get("id")) == reciter_id), "")
+        surah_name = next((s.get("name") for s in lists["surahs"] if int(s.get("id") or 0) == surah), "")
+        label = " – ".join(x.strip() for x in (surah_name, reciter_name) if x)
+        stream_url_bg(url, "quran", label, {"reciter_id": reciter_id, "surah": surah})
+        proc = current_process
+        started = time_module.time()
+        if proc is None:
+            return
+        rc = proc.wait()
+        # Stopped/replaced by the user, or a stream that failed immediately: don't chain.
+        if rc != 0 or current_process is not proc or time_module.time() - started < 30 or surah >= 114:
+            return
+        surah += 1
 
 
 @app.post("/api/launch/{app_id}")

@@ -1,74 +1,134 @@
-import { useEffect, useState } from 'react';
-import { ArrowRight } from 'lucide-react';
-import { getMawaqitSettings, saveMawaqitSettings, syncPrayers } from '../api';
-import { IDLE_KEY, IDLE_MS_DEFAULT } from '../constants';
+import { useRef, useState } from 'react';
+import { Check, Globe, Languages, MapPin, RefreshCw, Smartphone, Speaker } from 'lucide-react';
+import { useI18n } from '../i18n';
+import useDragScroll from '../hooks/useDragScroll';
+import Header from '../components/Header';
+import { syncPrayers, testSpeaker } from '../api';
 
-export default function Settings({ onBack, idleMs, setIdleMs }) {
-  const [city, setCity] = useState('Eindhoven');
-  const [country, setCountry] = useState('Netherlands');
-  const [slug, setSlug] = useState('');
-  const [status, setStatus] = useState('');
+function Section({ icon, title, hint, children }) {
+  const Icon = icon;
+  return (
+    <section className="card p-3 flex flex-col gap-2.5">
+      <div>
+        <h2 className="flex items-center gap-2 text-base font-black">
+          <Icon className="w-5 h-5 text-family-teal" />{title}
+        </h2>
+        {hint && <p className="text-xs text-white/60 mt-0.5">{hint}</p>}
+      </div>
+      {children}
+    </section>
+  );
+}
 
-  useEffect(() => {
-    getMawaqitSettings().then((s) => {
-      if (s.city) setCity(s.city);
-      if (s.country) setCountry(s.country);
-      if (s.mosque_slug) setSlug(s.mosque_slug);
-    }).catch(() => {});
-  }, []);
+function Choice({ active, onClick, children, disabled }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className={`touch-btn flex-1 rounded-2xl px-3 py-2 flex items-center gap-2 text-start font-bold transition active:scale-[0.98] ${
+        active ? 'bg-family-gold text-family-ink' : 'bg-white/[0.07] ring-1 ring-white/10'
+      }`}
+    >
+      <span className={`w-6 h-6 shrink-0 rounded-full flex items-center justify-center ${active ? 'bg-family-ink/15' : 'ring-2 ring-white/25'}`}>
+        {active && <Check className="w-4 h-4" />}
+      </span>
+      <span className="min-w-0">{children}</span>
+    </button>
+  );
+}
 
-  const save = async () => {
-    setStatus('جاري الحفظ…');
+export default function Settings({
+  now, data, mosques, selectedMosqueId, switchingMosque, onSelectMosque, onBack, onSynced,
+}) {
+  const { t, lang, setLang } = useI18n();
+  const [syncState, setSyncState] = useState('');
+  const [testing, setTesting] = useState(false);
+  const scrollRef = useRef(null);
+  useDragScroll(scrollRef);
+
+  const sync = async () => {
+    setSyncState('syncing');
     try {
-      await saveMawaqitSettings({
-        mosque_slug: slug,
-        city,
-        country,
-        mosque_name: slug || `${city}, ${country}`,
-      });
       const res = await syncPrayers();
-      setStatus(res.status === 'ok' ? `تم المزامنة (${res.source || 'mawaqit'})` : (res.message || 'حفظ'));
+      setSyncState(res.status === 'ok' ? 'synced' : 'syncFailed');
+      onSynced();
     } catch {
-      setStatus('فشل الحفظ');
+      setSyncState('syncFailed');
     }
   };
 
+  const test = async () => {
+    setTesting(true);
+    await testSpeaker().catch(() => {});
+    window.setTimeout(() => setTesting(false), 3000);
+  };
+
+  const source = data?.prayerSource;
+  const publicUrl = data?.settings?.publicUrl || window.location.origin;
+
   return (
-    <div className="family-bg h-full w-full overflow-y-auto p-3 sm:p-4">
-      <div className="max-w-xl mx-auto">
-        <header className="flex items-center gap-3 mb-3">
-          <button className="touch-btn glass rounded-full px-3" onClick={onBack}>
-            <ArrowRight className="w-5 h-5" />
-          </button>
-          <h2 className="text-xl font-black">الإعدادات</h2>
-        </header>
-        <div className="glass rounded-2xl p-4 flex flex-col gap-3">
-          <label className="text-sm font-bold">مدينة الصلاة
-            <input className="mt-1 w-full bg-black/30 rounded-xl px-3 py-3" value={city} onChange={(e) => setCity(e.target.value)} />
-          </label>
-          <label className="text-sm font-bold">الدولة
-            <input className="mt-1 w-full bg-black/30 rounded-xl px-3 py-3" value={country} onChange={(e) => setCountry(e.target.value)} />
-          </label>
-          <label className="text-sm font-bold">Mawaqit slug / رابط المسجد
-            <input className="mt-1 w-full bg-black/30 rounded-xl px-3 py-3" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder="mosque-slug" />
-          </label>
-          <label className="text-sm font-bold">شاشة التوقف (ثواني)
-            <input
-              type="number"
-              min="15"
-              className="mt-1 w-full bg-black/30 rounded-xl px-3 py-3"
-              value={Math.round(idleMs / 1000)}
-              onChange={(e) => {
-                const ms = Math.max(15, Number(e.target.value) || 60) * 1000;
-                setIdleMs(ms);
-                localStorage.setItem(IDLE_KEY, String(ms));
-              }}
-            />
-          </label>
-          <button className="touch-btn bg-family-gold text-family-ink rounded-2xl font-black" onClick={save}>حفظ ومزامنة المواقيت</button>
-          {status && <p className="text-sm">{status}</p>}
+    <>
+      <Header now={now} title={t('settings')} onBack={onBack} />
+      <main ref={scrollRef} className="scroll-area flex-1 min-h-0 overflow-y-auto px-3 pb-3">
+        <div className="grid gap-3 md:grid-cols-2">
+          <Section icon={Languages} title={t('language')}>
+            <div className="flex gap-2">
+              <Choice active={lang === 'ar'} onClick={() => setLang('ar')}>العربية</Choice>
+              <Choice active={lang === 'en'} onClick={() => setLang('en')}>English</Choice>
+            </div>
+          </Section>
+
+          <Section icon={Speaker} title={t('speaker')} hint={t('speakerHint')}>
+            <button
+              type="button"
+              onClick={test}
+              disabled={testing}
+              className="touch-btn rounded-2xl bg-family-teal font-black flex items-center justify-center gap-2 active:scale-[0.98] transition disabled:opacity-60"
+            >
+              <Speaker className="w-5 h-5" />{testing ? t('testing') : t('testSpeaker')}
+            </button>
+          </Section>
+
+          <div className="md:col-span-2">
+            <Section icon={MapPin} title={t('mosque')} hint={t('mosqueHint')}>
+              <div className="flex flex-col md:flex-row gap-2">
+                {mosques.map((m) => (
+                  <Choice key={m.id} active={m.id === selectedMosqueId} disabled={switchingMosque} onClick={() => onSelectMosque(m.id)}>
+                    {lang === 'ar' ? m.nameAr : m.nameEn}
+                  </Choice>
+                ))}
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={sync}
+                  className="touch-btn rounded-2xl bg-white/10 ring-1 ring-white/15 px-4 font-bold flex items-center gap-2 active:scale-[0.98] transition"
+                >
+                  <RefreshCw className={`w-4 h-4 ${syncState === 'syncing' || switchingMosque ? 'animate-spin' : ''}`} />
+                  {syncState === 'syncing' ? t('syncing') : t('syncNow')}
+                </button>
+                {syncState && syncState !== 'syncing' && (
+                  <span className={`text-sm font-bold ${syncState === 'synced' ? 'text-emerald-300' : 'text-rose-300'}`}>{t(syncState)}</span>
+                )}
+              </div>
+              {source && (
+                <p className="text-xs text-white/55">
+                  {t('source')}: {source.source === 'mawaqit' ? 'Mawaqit' : 'Aladhan'} · {source.mosque_name}
+                </p>
+              )}
+            </Section>
+          </div>
+
+          <div className="md:col-span-2">
+            <Section icon={Smartphone} title={t('phoneControl')} hint={t('phoneControlHint')}>
+              <p className="flex items-center gap-2 text-lg font-black text-family-gold" dir="ltr">
+                <Globe className="w-5 h-5" />{publicUrl}
+              </p>
+            </Section>
+          </div>
         </div>
-      </div>
-    </div>
+      </main>
+    </>
   );
 }

@@ -1,108 +1,145 @@
-import { useCallback, useEffect, useState } from 'react';
-import Screensaver from './screens/Screensaver';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { I18nProvider } from './i18n';
 import Home from './screens/Home';
 import Applications from './screens/Applications';
 import AppViewer from './screens/AppViewer';
 import Quran from './screens/Quran';
 import Settings from './screens/Settings';
-import useIdle from './hooks/useIdle';
-import { IDLE_KEY, IDLE_MS_DEFAULT, KIDS_APPS, RADIO_STATIONS } from './constants';
-import { getApps, getNow, getSongs, getVolume, launchApp, playRadio, playSong, setVolume as postVolume, stopAudio } from './api';
+import VolumeDock from './components/VolumeDock';
+import { KIDS_APPS, LANG_KEY, RADIO_STATIONS } from './constants';
+import {
+  getApps, getAudioStatus, getNow, getSongs, launchApp, playRadio, playSong, saveHubSettings,
+  selectMosque, setVolume as postVolume, stopAudio,
+} from './api';
+
+const NOW_POLL_MS = 30_000;
+const AUDIO_POLL_MS = 4_000;
 
 export default function App() {
-  const [screen, setScreen] = useState('screensaver');
-  const [now, setNow] = useState(null);
+  const [lang, setLangState] = useState(() => localStorage.getItem(LANG_KEY) || 'ar');
+  const serverLang = useRef(null);
+  const [screen, setScreen] = useState('home');
+  const [data, setData] = useState(null);
+  const [clock, setClock] = useState(() => new Date());
+  const [audio, setAudio] = useState({ type: 'none' });
+  const [volume, setVolumeState] = useState(50);
   const [apps, setApps] = useState(KIDS_APPS);
+  const [songs, setSongs] = useState([]);
   const [activeApp, setActiveApp] = useState(null);
   const [appMessage, setAppMessage] = useState('');
-  const [radioIndex, setRadioIndex] = useState(0);
-  const [radioOn, setRadioOn] = useState(false);
-  const [volume, setVolume] = useState(50);
-  const [songs, setSongs] = useState([]);
-  const [song, setSong] = useState('');
-  const [songOn, setSongOn] = useState(false);
-  const [idleMs, setIdleMs] = useState(() => {
-    const stored = Number(localStorage.getItem(IDLE_KEY));
-    return stored >= 15000 ? stored : IDLE_MS_DEFAULT;
-  });
+  const [switchingMosque, setSwitchingMosque] = useState(false);
+  const lastVolumeTouch = useRef(0);
+  const volumeTimer = useRef(null);
+  const preMuteVolume = useRef(50);
 
-  const goScreensaver = useCallback(() => setScreen('screensaver'), []);
-  useIdle(idleMs, goScreensaver, screen !== 'screensaver');
-
-  useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        const data = await getNow();
-        if (alive) {
-          setNow(data);
-          if (data.nextPrayer?.seconds > 0) {
-            data.nextPrayer.seconds -= 0;
-          }
-        }
-      } catch {
-        // keep last snapshot
-      }
-    };
-    tick();
-    const id = window.setInterval(tick, 15000);
-    const clock = window.setInterval(() => {
-      setNow((prev) => {
-        if (!prev) return prev;
-        const d = new Date();
-        const next = { ...prev, clock: d.toTimeString().slice(0, 8) };
-        if (prev.nextPrayer?.seconds > 0) {
-          next.nextPrayer = { ...prev.nextPrayer, seconds: prev.nextPrayer.seconds - 1 };
-        }
-        return next;
-      });
-    }, 1000);
-    return () => {
-      alive = false;
-      window.clearInterval(id);
-      window.clearInterval(clock);
-    };
+  const setLang = useCallback((next) => {
+    setLangState(next);
+    localStorage.setItem(LANG_KEY, next);
+    serverLang.current = next;
+    saveHubSettings({ language: next }).catch(() => {});
   }, []);
 
-  useEffect(() => {
-    getVolume().then((v) => setVolume(v.level ?? 50)).catch(() => {});
-    getSongs().then((list) => {
-      setSongs(list || []);
-      if (list?.[0]) setSong(list[0]);
-    }).catch(() => {});
-    getApps().then((list) => { if (list?.length) setApps(list); }).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (!radioOn) return undefined;
-    playRadio(RADIO_STATIONS[radioIndex].url, 'play').catch(() => {});
-    return undefined;
-  }, [radioIndex]);
-
-  const onRadioToggle = async () => {
-    const next = !radioOn;
-    setRadioOn(next);
-    setSongOn(false);
-    const station = RADIO_STATIONS[radioIndex];
-    await playRadio(station.url, next ? 'play' : 'stop');
-  };
-
-  const onSongToggle = async () => {
-    if (!song) return;
-    const next = !songOn;
-    setSongOn(next);
-    setRadioOn(false);
-    await playSong(song, next ? 'play' : 'stop');
-  };
-
-  const onVolume = async (level) => {
-    setVolume(level);
+  const refreshNow = useCallback(async () => {
     try {
-      await postVolume(level);
+      const next = await getNow();
+      setData(next);
+      const remoteLang = next?.settings?.language;
+      if (remoteLang && remoteLang !== serverLang.current) {
+        serverLang.current = remoteLang;
+        setLangState(remoteLang);
+        localStorage.setItem(LANG_KEY, remoteLang);
+      }
     } catch {
-      // ignore
+      // keep the last snapshot while offline
     }
-  };
+  }, []);
+
+  const refreshAudio = useCallback(async () => {
+    try {
+      const status = await getAudioStatus();
+      setAudio(status);
+      if (status.volume && Date.now() - lastVolumeTouch.current > 3000) {
+        setVolumeState(status.volume.level ?? 50);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const refreshAudioSoon = useCallback(() => {
+    window.setTimeout(refreshAudio, 400);
+    window.setTimeout(refreshAudio, 1800);
+  }, [refreshAudio]);
+
+  useEffect(() => {
+    refreshNow();
+    refreshAudio();
+    getSongs().then((list) => setSongs(list || [])).catch(() => {});
+    getApps().then((list) => { if (list?.length) setApps(list); }).catch(() => {});
+    const nowId = window.setInterval(refreshNow, NOW_POLL_MS);
+    const audioId = window.setInterval(refreshAudio, AUDIO_POLL_MS);
+    const clockId = window.setInterval(() => setClock(new Date()), 1000);
+    return () => {
+      window.clearInterval(nowId);
+      window.clearInterval(audioId);
+      window.clearInterval(clockId);
+    };
+  }, [refreshNow, refreshAudio]);
+
+  const onVolume = useCallback((level) => {
+    lastVolumeTouch.current = Date.now();
+    setVolumeState(level);
+    window.clearTimeout(volumeTimer.current);
+    volumeTimer.current = window.setTimeout(() => {
+      postVolume(level).catch(() => {});
+    }, 120);
+  }, []);
+
+  const onToggleMute = useCallback(() => {
+    if (volume > 0) {
+      preMuteVolume.current = volume;
+      onVolume(0);
+    } else {
+      onVolume(preMuteVolume.current || 40);
+    }
+  }, [volume, onVolume]);
+
+  const onPlayStation = useCallback(async (station) => {
+    const isCurrent = audio.type === 'radio' && audio.data === station.url;
+    await playRadio(station.url, isCurrent ? 'stop' : 'play', station.nameAr).catch(() => {});
+    refreshAudioSoon();
+  }, [audio, refreshAudioSoon]);
+
+  const onPlaySong = useCallback(async (name) => {
+    const isCurrent = audio.type === 'song' && audio.label === name;
+    await playSong(name, isCurrent ? 'stop' : 'play').catch(() => {});
+    refreshAudioSoon();
+  }, [audio, refreshAudioSoon]);
+
+  const onStop = useCallback(async () => {
+    await stopAudio().catch(() => {});
+    refreshAudioSoon();
+  }, [refreshAudioSoon]);
+
+  const mosques = useMemo(() => data?.mosques || [], [data?.mosques]);
+  const selectedMosqueId = data?.settings?.mosque;
+  const onSelectMosque = useCallback(async (id) => {
+    setSwitchingMosque(true);
+    try {
+      await selectMosque(id);
+      await refreshNow();
+    } catch {
+      // keep current mosque
+    } finally {
+      setSwitchingMosque(false);
+    }
+  }, [refreshNow]);
+
+  const onSwitchMosque = useCallback(() => {
+    if (mosques.length < 2 || switchingMosque) return;
+    const idx = mosques.findIndex((m) => m.id === selectedMosqueId);
+    onSelectMosque(mosques[(idx + 1) % mosques.length].id);
+  }, [mosques, selectedMosqueId, switchingMosque, onSelectMosque]);
 
   const openApp = async (app) => {
     setActiveApp(app);
@@ -111,56 +148,71 @@ export default function App() {
       try {
         const res = await launchApp(app.id);
         const body = res.data || {};
-        if (body.status === 'not_installed') {
-          setAppMessage('التطبيق غير مثبت على الراسبيري باي بعد.');
-        } else if (body.status === 'error') {
-          setAppMessage(body.message || 'تعذر التشغيل');
-        }
+        if (body.status === 'not_installed') setAppMessage('appNotInstalled');
+        else if (body.status === 'error') setAppMessage('appLaunchError');
       } catch {
-        setAppMessage('تعذر تشغيل التطبيق الأصلي من هذا الجهاز.');
+        setAppMessage('appLaunchError');
       }
     }
     setScreen('viewer');
   };
 
-  if (screen === 'screensaver') {
-    return <Screensaver now={now} onWake={() => setScreen('home')} />;
-  }
+  const station = audio.type === 'radio' ? RADIO_STATIONS.find((s) => s.url === audio.data) : null;
+  const dockAudio = station ? { ...audio, label: lang === 'ar' ? station.nameAr : station.nameEn } : audio;
+  const goHome = () => setScreen('home');
+
+  let body;
   if (screen === 'apps') {
-    return <Applications apps={apps} onBack={() => setScreen('home')} onOpen={openApp} />;
-  }
-  if (screen === 'viewer') {
-    return <AppViewer app={activeApp} message={appMessage} onBack={() => setScreen('apps')} />;
-  }
-  if (screen === 'quran') {
-    return <Quran onBack={() => { stopAudio().catch(() => {}); setScreen('home'); }} />;
-  }
-  if (screen === 'settings') {
-    return <Settings onBack={() => setScreen('home')} idleMs={idleMs} setIdleMs={setIdleMs} />;
+    body = <Applications now={clock} apps={apps} onBack={goHome} onOpen={openApp} />;
+  } else if (screen === 'viewer') {
+    body = <AppViewer app={activeApp} message={appMessage} onBack={() => setScreen('apps')} />;
+  } else if (screen === 'quran') {
+    body = <Quran now={clock} audio={audio} onBack={goHome} onChanged={refreshAudioSoon} />;
+  } else if (screen === 'settings') {
+    body = (
+      <Settings
+        now={clock}
+        data={data}
+        mosques={mosques}
+        selectedMosqueId={selectedMosqueId}
+        switchingMosque={switchingMosque}
+        onSelectMosque={onSelectMosque}
+        onBack={goHome}
+        onSynced={refreshNow}
+      />
+    );
+  } else {
+    body = (
+      <Home
+        now={clock}
+        data={data}
+        audio={audio}
+        songs={songs}
+        mosque={mosques.find((m) => m.id === selectedMosqueId) || mosques[0]}
+        switchingMosque={switchingMosque}
+        onSwitchMosque={onSwitchMosque}
+        onPlayStation={onPlayStation}
+        onPlaySong={onPlaySong}
+        onOpen={setScreen}
+      />
+    );
   }
 
   return (
-    <Home
-      now={now}
-      radioIndex={radioIndex}
-      setRadioIndex={setRadioIndex}
-      radioOn={radioOn}
-      onRadioToggle={onRadioToggle}
-      volume={volume}
-      onVolume={onVolume}
-      songs={songs}
-      song={song}
-      setSong={setSong}
-      songOn={songOn}
-      onSongToggle={onSongToggle}
-      onOpen={(id) => {
-        if (id === 'quran') {
-          stopAudio().catch(() => {});
-          setRadioOn(false);
-          setSongOn(false);
-        }
-        setScreen(id);
-      }}
-    />
+    <I18nProvider lang={lang} setLang={setLang}>
+      <div className="family-bg h-full w-full flex flex-col" translate="no">
+        <div className="flex-1 min-h-0 flex flex-col">{body}</div>
+        {screen !== 'viewer' && (
+          <VolumeDock
+            audio={dockAudio}
+            volume={volume}
+            muted={volume === 0}
+            onVolume={onVolume}
+            onToggleMute={onToggleMute}
+            onStop={onStop}
+          />
+        )}
+      </div>
+    </I18nProvider>
   );
 }
