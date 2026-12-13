@@ -18,8 +18,10 @@ services:
       - ./sounds:/sounds
       - ./data:/data
       - ./asound.conf:/etc/asound.conf:ro
-    devices:
+      # Bind-mounted (not `devices:`) so a re-plugged USB speaker appears without recreating the container.
       - /dev/snd:/dev/snd
+    device_cgroup_rules:
+      - "c 116:* rmw"
     group_add:
       - audio
     environment:
