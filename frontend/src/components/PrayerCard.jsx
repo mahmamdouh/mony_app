@@ -82,8 +82,8 @@ export default function PrayerCard({ prayers, iqama, jumua, now, mosque, switchi
                   : `bg-white/[0.06] ring-1 ring-white/10 ${past ? 'opacity-50' : ''}`
               }`}
             >
-              <span className="text-sm font-bold">{label}</span>
-              <span className="text-xl font-black tabular-nums leading-tight">{time || '--:--'}</span>
+              <span className="text-xs sm:text-sm font-bold">{label}</span>
+              <span className="text-base sm:text-lg lg:text-xl font-black tabular-nums leading-tight">{time || '--:--'}</span>
               <span className={`text-[10px] font-semibold tabular-nums ${active ? 'text-family-ink/70' : 'text-white/55'}`}>
                 {iqama?.[id] ? `${t('iqamaShort')} ${iqama[id]}` : '\u00a0'}
               </span>

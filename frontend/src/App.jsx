@@ -5,7 +5,9 @@ import Applications from './screens/Applications';
 import AppViewer from './screens/AppViewer';
 import Quran from './screens/Quran';
 import Settings from './screens/Settings';
+import Listen from './screens/Listen';
 import VolumeDock from './components/VolumeDock';
+import NavBar from './components/NavBar';
 import { KIDS_APPS, LANG_KEY, RADIO_STATIONS } from './constants';
 import {
   getApps, getAudioStatus, getNow, getSongs, launchApp, playRadio, playSong, saveHubSettings,
@@ -159,15 +161,17 @@ export default function App() {
 
   const station = audio.type === 'radio' ? RADIO_STATIONS.find((s) => s.url === audio.data) : null;
   const dockAudio = station ? { ...audio, label: lang === 'ar' ? station.nameAr : station.nameEn } : audio;
-  const goHome = () => setScreen('home');
-
   let body;
   if (screen === 'apps') {
-    body = <Applications now={clock} apps={apps} onBack={goHome} onOpen={openApp} />;
+    body = <Applications now={clock} apps={apps} onOpen={openApp} />;
   } else if (screen === 'viewer') {
     body = <AppViewer app={activeApp} message={appMessage} onBack={() => setScreen('apps')} />;
   } else if (screen === 'quran') {
-    body = <Quran now={clock} audio={audio} onBack={goHome} onChanged={refreshAudioSoon} />;
+    body = <Quran now={clock} audio={audio} onChanged={refreshAudioSoon} />;
+  } else if (screen === 'listen') {
+    body = (
+      <Listen now={clock} audio={audio} songs={songs} onPlayStation={onPlayStation} onPlaySong={onPlaySong} />
+    );
   } else if (screen === 'settings') {
     body = (
       <Settings
@@ -177,7 +181,6 @@ export default function App() {
         selectedMosqueId={selectedMosqueId}
         switchingMosque={switchingMosque}
         onSelectMosque={onSelectMosque}
-        onBack={goHome}
         onSynced={refreshNow}
       />
     );
@@ -186,31 +189,34 @@ export default function App() {
       <Home
         now={clock}
         data={data}
-        audio={audio}
-        songs={songs}
         mosque={mosques.find((m) => m.id === selectedMosqueId) || mosques[0]}
         switchingMosque={switchingMosque}
         onSwitchMosque={onSwitchMosque}
-        onPlayStation={onPlayStation}
-        onPlaySong={onPlaySong}
-        onOpen={setScreen}
       />
     );
   }
 
+  const fullScreen = screen === 'viewer';
+
   return (
     <I18nProvider lang={lang} setLang={setLang}>
-      <div className="family-bg h-full w-full flex flex-col" translate="no">
-        <div className="flex-1 min-h-0 flex flex-col">{body}</div>
-        {screen !== 'viewer' && (
-          <VolumeDock
-            audio={dockAudio}
-            volume={volume}
-            muted={volume === 0}
-            onVolume={onVolume}
-            onToggleMute={onToggleMute}
-            onStop={onStop}
-          />
+      <div className="family-bg app-root w-full flex flex-col" translate="no">
+        <div className="flex-1 min-h-0 flex">
+          {!fullScreen && <NavBar variant="rail" screen={screen} onNavigate={setScreen} />}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col">{body}</div>
+        </div>
+        {!fullScreen && (
+          <>
+            <NavBar variant="bottom" screen={screen} onNavigate={setScreen} />
+            <VolumeDock
+              audio={dockAudio}
+              volume={volume}
+              muted={volume === 0}
+              onVolume={onVolume}
+              onToggleMute={onToggleMute}
+              onStop={onStop}
+            />
+          </>
         )}
       </div>
     </I18nProvider>
