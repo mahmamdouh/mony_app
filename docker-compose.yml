@@ -1,18 +1,96 @@
+# Elmohtady Family hub + Nabd kids web platforms.
+# PLATFORMS_DIR defaults to the parent Nabd_kids_edu/platforms folder.
+
+x-platform: &platform
+  image: nginx:alpine
+  restart: unless-stopped
+
 services:
-  backend:
+  hub:
     build:
-      context: ./backend
-    container_name: mony
+      context: .
+      dockerfile: Dockerfile
+    container_name: elmohtady-family
     restart: always
     ports:
-      - "80:8000"          # serve directly on port 80, no nginx needed
+      - "80:8000"
     volumes:
       - ./sounds:/sounds
       - ./data:/data
       - ./asound.conf:/etc/asound.conf:ro
     devices:
-      - /dev/snd:/dev/snd  # pass audio hardware into container
+      - /dev/snd:/dev/snd
+    group_add:
+      - audio
     environment:
       - TZ=Europe/Amsterdam
-    group_add:
-      - audio              # ensure the mony user can access audio hardware
+      - PRAYER_CITY=${PRAYER_CITY:-Eindhoven}
+      - PRAYER_COUNTRY=${PRAYER_COUNTRY:-Netherlands}
+      - WEATHER_LAT=${WEATHER_LAT:-51.4416}
+      - WEATHER_LON=${WEATHER_LON:-5.4697}
+    networks:
+      - family
+
+  sugarizer:
+    <<: *platform
+    container_name: sugarizer
+    ports:
+      - "8103:80"
+    volumes:
+      - ${PLATFORMS_DIR:-../platforms}/sugarizer:/usr/share/nginx/html:ro
+    networks:
+      - family
+
+  feedthemonster:
+    <<: *platform
+    container_name: feedthemonster
+    ports:
+      - "8105:80"
+    volumes:
+      - ${PLATFORMS_DIR:-../platforms}/feedthemonster:/usr/share/nginx/html:ro
+    networks:
+      - family
+
+  kiwix:
+    <<: *platform
+    container_name: kiwix
+    ports:
+      - "8109:80"
+    volumes:
+      - ${PLATFORMS_DIR:-../platforms}/kiwix:/usr/share/nginx/html:ro
+    networks:
+      - family
+
+  scratch3:
+    <<: *platform
+    container_name: scratch3
+    ports:
+      - "8110:80"
+    volumes:
+      - ${PLATFORMS_DIR:-../platforms}/scratch3:/usr/share/nginx/html:ro
+    networks:
+      - family
+
+  phet:
+    <<: *platform
+    container_name: phet
+    ports:
+      - "8111:80"
+    volumes:
+      - ${PLATFORMS_DIR:-../platforms}/phet:/usr/share/nginx/html:ro
+    networks:
+      - family
+
+  phoniebox:
+    <<: *platform
+    container_name: phoniebox
+    ports:
+      - "8114:80"
+    volumes:
+      - ${PLATFORMS_DIR:-../platforms}/phoniebox:/usr/share/nginx/html:ro
+    networks:
+      - family
+
+networks:
+  family:
+    driver: bridge

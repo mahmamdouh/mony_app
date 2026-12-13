@@ -5,13 +5,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional
 import os
+import json
 import subprocess
 import threading
 import asyncio
 import sqlite3
 import time as time_module
+import urllib.parse
+import urllib.request
 from contextlib import contextmanager, asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 
 
@@ -174,7 +177,7 @@ current_process: Optional[subprocess.Popen] = None
 process_lock = threading.Lock()
 
 # Tracks what is currently playing so Azan can resume it afterwards
-# { "type": "none" | "radio" | "song" | "azan",  "data": url_or_path }
+# { "type": "none" | "radio" | "song" | "azan" | "quran",  "data": url_or_path }
 current_playing_state: dict = {"type": "none", "data": None}
 
 if os.path.exists("/sounds"):
@@ -239,15 +242,19 @@ def play_tts_bg(text: str):
     if os.path.exists(file_path):
         play_file_bg(file_path)
 
-def stream_radio_bg(url: str):
+def stream_url_bg(url: str, kind: str = "radio"):
     global current_process, current_playing_state
     kill_current()
-    current_playing_state = {"type": "radio", "data": url}
+    current_playing_state = {"type": kind, "data": url}
     cmd = ["cvlc", "--quiet", url]
     with process_lock:
         current_process = subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
+
+
+def stream_radio_bg(url: str):
+    stream_url_bg(url, "radio")
 
 def play_azan_and_resume(azan_path: str):
     """
@@ -283,8 +290,8 @@ def play_azan_and_resume(azan_path: str):
     print(f"Azan finished. Resuming: {prev}")
 
     # 4. Resume previous playback
-    if prev["type"] == "radio" and prev["data"]:
-        stream_radio_bg(prev["data"])
+    if prev["type"] in ("radio", "quran") and prev["data"]:
+        stream_url_bg(prev["data"], prev["type"])
     elif prev["type"] == "song" and prev["data"]:
         if os.path.exists(prev["data"]):
             play_file_bg(prev["data"])
@@ -363,7 +370,7 @@ class MawaqitSettings(BaseModel):
 # ── Health ───────────────────────────────────────────────────────────────────
 @app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "app": "Elmohtady Family"}
 
 # ── Server Time (for clock sync) ──────────────────────────────────────────────────────
 @app.get("/api/time")
@@ -1078,6 +1085,337 @@ async def get_prayers():
 async def trigger_prayer_sync():
     """Manual re-sync button — awaits sync and returns updated prayer times."""
     return await sync_prayer_times()
+
+
+# ── Elmohtady Family hub (weather, hijri, quran, apps) ─────────────────────
+PRAYER_ORDER = ["Fajr", "Shuruq", "Dhuhr", "Asr", "Maghrib", "Isha"]
+WEATHER_LAT = float(os.environ.get("WEATHER_LAT", "51.4416"))
+WEATHER_LON = float(os.environ.get("WEATHER_LON", "5.4697"))
+WMO_AR = {
+    0: "صافي", 1: "غالباً صافي", 2: "غائم جزئياً", 3: "غائم",
+    45: "ضباب", 48: "ضباب متجمد", 51: "رذاذ خفيف", 53: "رذاذ", 55: "رذاذ كثيف",
+    61: "مطر خفيف", 63: "مطر", 65: "مطر غزير", 71: "ثلج خفيف", 73: "ثلج", 75: "ثلج كثيف",
+    80: "زخات مطر", 81: "زخات", 82: "زخات غزيرة", 95: "عاصفة رعدية",
+}
+WMO_EN = {
+    0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Rime fog", 51: "Light drizzle", 53: "Drizzle", 55: "Dense drizzle",
+    61: "Light rain", 63: "Rain", 65: "Heavy rain", 71: "Light snow", 73: "Snow", 75: "Heavy snow",
+    80: "Rain showers", 81: "Showers", 82: "Heavy showers", 95: "Thunderstorm",
+}
+
+_hijri_cache = {"date": None, "data": {}}
+_weather_cache = {"ts": 0.0, "data": {}}
+_quran_cache = {"ts": 0.0, "reciters": [], "surahs": []}
+
+KIDS_APPS = [
+    {"id": "gcompris", "nameEn": "GCompris", "nameAr": "جي كومبريس", "kind": "native", "port": None, "color": "#FF6B35"},
+    {"id": "sugarizer", "nameEn": "Sugarizer", "nameAr": "سوجارايزر", "kind": "web", "port": 8103, "color": "#2EC4B6"},
+    {"id": "feedthemonster", "nameEn": "Feed the Monster", "nameAr": "أطعم الوحش", "kind": "web", "port": 8105, "color": "#7B2D8B"},
+    {"id": "tuxpaint", "nameEn": "Tux Paint", "nameAr": "تكس بينت", "kind": "native", "port": None, "color": "#06D6A0"},
+    {"id": "kiwix", "nameEn": "Kiwix", "nameAr": "كيويكس", "kind": "web", "port": 8109, "color": "#3A86FF"},
+    {"id": "scratch3", "nameEn": "Scratch 3", "nameAr": "سكراتش 3", "kind": "web", "port": 8110, "color": "#FF6B6B"},
+    {"id": "phet", "nameEn": "PhET Simulations", "nameAr": "فيت للمحاكاة", "kind": "web", "port": 8111, "color": "#4ECDC4"},
+    {"id": "tuxmath", "nameEn": "TuxMath", "nameAr": "تكس ماث", "kind": "native", "port": None, "color": "#45B7D1"},
+    {"id": "tuxtyping", "nameEn": "Tux Typing", "nameAr": "تكس تايبنج", "kind": "native", "port": None, "color": "#96CEB4"},
+    {"id": "phoniebox", "nameEn": "Phoniebox", "nameAr": "فونيبوكس", "kind": "web", "port": 8114, "color": "#FFEAA7"},
+]
+
+NATIVE_LAUNCH = {
+    "gcompris": (["gcompris-qt", "-f"],),
+    "tuxpaint": (["tuxpaint", "--fullscreen=yes"],),
+    "tuxmath": (["tuxmath", "-f"],),
+    "tuxtyping": (["tuxtype", "-f"],),
+}
+
+
+def _http_json(url: str, timeout: int = 12):
+    req = urllib.request.Request(url, headers={"User-Agent": "ElmohtadyFamily/2.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _seconds_until(hhmm: str) -> int:
+    now = datetime.now()
+    try:
+        hour, minute = [int(x) for x in hhmm.split(":")[:2]]
+    except Exception:
+        return 0
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return int((target - now).total_seconds())
+
+
+def _next_prayer_payload(times: dict) -> Optional[dict]:
+    now = datetime.now().strftime("%H:%M")
+    for name in PRAYER_ORDER:
+        t = times.get(name)
+        if t and str(t)[:5] > now:
+            hhmm = str(t)[:5]
+            return {"name": name, "time": hhmm, "seconds": _seconds_until(hhmm)}
+    fajr = times.get("Fajr")
+    if fajr:
+        hhmm = str(fajr)[:5]
+        return {"name": "Fajr", "time": hhmm, "seconds": _seconds_until(hhmm), "tomorrow": True}
+    return None
+
+
+def _fetch_hijri(today: str) -> dict:
+    if _hijri_cache["date"] == today and _hijri_cache["data"]:
+        return _hijri_cache["data"]
+    try:
+        dt = datetime.strptime(today, "%Y-%m-%d")
+        payload = _http_json(f"https://api.aladhan.com/v1/gToH/{dt.strftime('%d-%m-%Y')}")
+        data = payload.get("data") or {}
+        hijri = data.get("hijri") or {}
+        month = hijri.get("month") or {}
+        weekday = hijri.get("weekday") or {}
+        result = {
+            "date": hijri.get("date"),
+            "day": hijri.get("day"),
+            "year": hijri.get("year"),
+            "weekday": weekday.get("ar"),
+            "month": month.get("ar"),
+            "monthEn": month.get("en"),
+            "formattedAr": f"{weekday.get('ar', '')} {hijri.get('day')} {month.get('ar', '')} {hijri.get('year')}".strip(),
+        }
+        _hijri_cache["date"] = today
+        _hijri_cache["data"] = result
+        return result
+    except Exception as e:
+        print(f"Hijri fetch error: {e}")
+        return _hijri_cache["data"] or {}
+
+
+def _fetch_weather() -> dict:
+    now_ts = time_module.time()
+    if _weather_cache["data"] and now_ts - _weather_cache["ts"] < 900:
+        return _weather_cache["data"]
+    try:
+        qs = urllib.parse.urlencode({
+            "latitude": WEATHER_LAT,
+            "longitude": WEATHER_LON,
+            "current": "temperature_2m,weather_code,relative_humidity_2m,wind_speed_10m",
+            "timezone": "auto",
+        })
+        payload = _http_json(f"https://api.open-meteo.com/v1/forecast?{qs}")
+        cur = payload.get("current") or {}
+        code = int(cur.get("weather_code") or 0)
+        result = {
+            "temperature": cur.get("temperature_2m"),
+            "humidity": cur.get("relative_humidity_2m"),
+            "wind": cur.get("wind_speed_10m"),
+            "code": code,
+            "descriptionEn": WMO_EN.get(code, "Weather"),
+            "descriptionAr": WMO_AR.get(code, "الطقس"),
+            "lat": WEATHER_LAT,
+            "lon": WEATHER_LON,
+        }
+        _weather_cache["ts"] = now_ts
+        _weather_cache["data"] = result
+        return result
+    except Exception as e:
+        print(f"Weather fetch error: {e}")
+        return _weather_cache["data"] or {}
+
+
+def _load_quran_lists(force: bool = False):
+    now_ts = time_module.time()
+    if not force and _quran_cache["reciters"] and now_ts - _quran_cache["ts"] < 21600:
+        return _quran_cache
+    cache_dir = os.path.join(DATA_BASE, "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    reciters_path = os.path.join(cache_dir, "quran_reciters.json")
+    surahs_path = os.path.join(cache_dir, "quran_surahs.json")
+    reciters, surahs = [], []
+    try:
+        reciters_raw = _http_json("https://mp3quran.net/api/v3/reciters?language=ar")
+        reciters = reciters_raw.get("reciters") or []
+        with open(reciters_path, "w", encoding="utf-8") as f:
+            json.dump(reciters, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"Quran reciters fetch error: {e}")
+        if os.path.exists(reciters_path):
+            with open(reciters_path, encoding="utf-8") as f:
+                reciters = json.load(f)
+    try:
+        surahs_raw = _http_json("https://mp3quran.net/api/v3/suwar?language=ar")
+        surahs = surahs_raw.get("suwar") or []
+        with open(surahs_path, "w", encoding="utf-8") as f:
+            json.dump(surahs, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"Quran surahs fetch error: {e}")
+        if os.path.exists(surahs_path):
+            with open(surahs_path, encoding="utf-8") as f:
+                surahs = json.load(f)
+    _quran_cache["ts"] = now_ts
+    _quran_cache["reciters"] = reciters
+    _quran_cache["surahs"] = surahs
+    return _quran_cache
+
+
+def _quran_audio_url(reciter_id: str, surah: int) -> Optional[str]:
+    lists = _load_quran_lists()
+    rid = str(reciter_id)
+    for reciter in lists["reciters"]:
+        if str(reciter.get("id")) != rid:
+            continue
+        moshafs = reciter.get("moshaf") or []
+        if not moshafs:
+            continue
+        moshaf = moshafs[0]
+        server = (moshaf.get("server") or "").rstrip("/") + "/"
+        allowed = str(moshaf.get("surah_list") or "")
+        if allowed and str(surah) not in allowed.split(","):
+            continue
+        return f"{server}{int(surah):03d}.mp3"
+    return f"https://cdn.islamic.network/quran/audio-surah/128/ar.alafasy/{int(surah)}.mp3"
+
+
+async def _todays_prayers() -> dict:
+    today = datetime.now().strftime("%Y-%m-%d")
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT prayer, time FROM prayer_times WHERE date = ? ORDER BY time",
+            (today,),
+        ).fetchall()
+    if rows:
+        return {r["prayer"]: r["time"] for r in rows}
+    res = await sync_prayer_times()
+    return res.get("times") or {}
+
+
+@app.get("/api/now")
+async def hub_now():
+    now = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    prayers = await _todays_prayers()
+    weekday_en = now.strftime("%A")
+    weekday_ar = {
+        "Monday": "الاثنين", "Tuesday": "الثلاثاء", "Wednesday": "الأربعاء",
+        "Thursday": "الخميس", "Friday": "الجمعة", "Saturday": "السبت", "Sunday": "الأحد",
+    }.get(weekday_en, weekday_en)
+    month_ar = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+                "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"][now.month - 1]
+    return {
+        "iso": now.isoformat(),
+        "unix": time_module.time(),
+        "clock": now.strftime("%H:%M:%S"),
+        "gregorian": {
+            "date": today,
+            "day": now.day,
+            "year": now.year,
+            "month": now.month,
+            "monthName": now.strftime("%B"),
+            "monthNameAr": month_ar,
+            "weekday": weekday_en,
+            "weekdayAr": weekday_ar,
+        },
+        "hijri": _fetch_hijri(today),
+        "prayers": prayers,
+        "nextPrayer": _next_prayer_payload(prayers),
+        "weather": _fetch_weather(),
+        "audio": current_playing_state,
+        "app": "Elmohtady Family",
+    }
+
+
+@app.get("/api/weather")
+def get_weather():
+    return _fetch_weather()
+
+
+@app.get("/api/hijri")
+def get_hijri():
+    return _fetch_hijri(datetime.now().strftime("%Y-%m-%d"))
+
+
+@app.get("/api/apps")
+def list_kids_apps():
+    return KIDS_APPS
+
+
+@app.get("/api/audio/status")
+def audio_status():
+    return current_playing_state
+
+
+class QuranPlayRequest(BaseModel):
+    reciter_id: str
+    surah: int
+    action: str = "play"
+
+
+@app.get("/api/quran/reciters")
+def quran_reciters():
+    lists = _load_quran_lists()
+    out = []
+    for reciter in lists["reciters"]:
+        moshafs = reciter.get("moshaf") or []
+        first = moshafs[0] if moshafs else {}
+        out.append({
+            "id": reciter.get("id"),
+            "name": reciter.get("name"),
+            "letter": reciter.get("letter"),
+            "moshaf": first.get("name"),
+            "surah_total": first.get("surah_total"),
+        })
+    return out
+
+
+@app.get("/api/quran/surahs")
+def quran_surahs():
+    lists = _load_quran_lists()
+    return [
+        {
+            "id": s.get("id"),
+            "name": s.get("name"),
+            "start_page": s.get("start_page"),
+            "end_page": s.get("end_page"),
+            "makkia": s.get("makkia"),
+        }
+        for s in lists["surahs"]
+    ]
+
+
+@app.get("/api/quran/audio")
+def quran_audio(reciter_id: str, surah: int):
+    url = _quran_audio_url(reciter_id, surah)
+    if not url:
+        raise HTTPException(status_code=404, detail="Audio not found")
+    return {"url": url, "reciter_id": reciter_id, "surah": surah}
+
+
+@app.post("/api/quran/play")
+def quran_play(req: QuranPlayRequest):
+    if req.action in ("pause", "stop"):
+        kill_current()
+        return {"status": "stopped"}
+    url = _quran_audio_url(req.reciter_id, req.surah)
+    if not url:
+        raise HTTPException(status_code=404, detail="Audio not found")
+    threading.Thread(target=stream_url_bg, args=(url, "quran"), daemon=True).start()
+    return {"status": "playing", "url": url, "reciter_id": req.reciter_id, "surah": req.surah}
+
+
+@app.post("/api/launch/{app_id}")
+def launch_kids_app(app_id: str):
+    spec = NATIVE_LAUNCH.get(app_id)
+    if not spec:
+        raise HTTPException(status_code=404, detail="Unknown native app")
+    cmd = spec[0]
+    try:
+        env = os.environ.copy()
+        env.setdefault("DISPLAY", ":0")
+        subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"status": "ok", "app": app_id}
+    except FileNotFoundError:
+        return {"status": "not_installed", "app": app_id, "message": f"{cmd[0]} is not installed on the host"}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
 
 # ── Serve frontend ───────────────────────────────────────────────────────
 if os.path.exists("/app/static"):

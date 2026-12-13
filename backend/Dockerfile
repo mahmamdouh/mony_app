@@ -14,7 +14,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py .
+COPY *.py ./
 
 # Copy pre-built frontend static files (build locally, don't build in Docker)
 COPY static/ /app/static/

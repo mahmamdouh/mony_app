@@ -1,19 +1,12 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Nunito", "Poppins", "Inter", system-ui, sans-serif;
-  
-  --color-dory-blue: #0D70EA;
-  --color-dory-yellow: #FFD13B;
-  --color-reef-coral: #FF6B57;
-  --color-reef-sand: #F4D06F;
-  --color-ice-blue: #D6F4FF;
-  
-  --color-glass-dark: rgba(255, 255, 255, 0.25);
-  --color-glass-border: rgba(255, 255, 255, 0.55);
+  --font-sans: "Nunito", "Poppins", "Noto Naskh Arabic", system-ui, sans-serif;
+  --color-family-gold: #e8c36a;
+  --color-family-teal: #1fa7a0;
+  --color-family-ink: #0b1b2b;
 }
 
-/* ── Screen-fit for 10.1" kiosk — no page scroll ─────────────────────────── */
 html, body, #root {
   margin: 0;
   padding: 0;
@@ -23,19 +16,35 @@ html, body, #root {
 }
 
 body {
-  /* Dark modern background for glassmorphism */
-  background: linear-gradient(135deg, #09090b 0%, #171717 100%);
-  color: #f8fafc;
+  color: #fff;
   font-family: var(--font-sans);
-  /* Enable smooth touch scrolling inside scrollable children */
+  background: #0b1b2b;
   -webkit-overflow-scrolling: touch;
+  touch-action: manipulation;
 }
 
-/* Hide scrollbars globally but still allow scrolling inside panels */
 * {
-  scrollbar-width: none;        /* Firefox */
-  -ms-overflow-style: none;     /* IE/Edge */
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 *::-webkit-scrollbar {
-  display: none;                /* Chrome/Safari */
+  display: none;
+}
+
+.family-bg {
+  background-image: linear-gradient(180deg, rgba(8, 16, 28, 0.35) 0%, rgba(8, 16, 28, 0.72) 100%), url("/family.jpg");
+  background-size: cover;
+  background-position: center;
+}
+
+.glass {
+  background: rgba(10, 18, 32, 0.48);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+}
+
+.touch-btn {
+  min-height: 48px;
+  min-width: 48px;
 }
