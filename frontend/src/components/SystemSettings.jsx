@@ -189,8 +189,8 @@ export function BluetoothSection({ output }) {
     setError('');
     try {
       apply(await bluetoothAction(action, mac));
-    } catch (err) {
-      setError(errorText(err, t('btFailed')));
+    } catch {
+      setError(t('btFailed'));
     } finally {
       setBusyMac(null);
     }
