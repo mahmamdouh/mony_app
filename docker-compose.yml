@@ -20,6 +20,8 @@ services:
       - ./asound.conf:/etc/asound.conf:ro
       # Bind-mounted (not `devices:`) so a re-plugged USB speaker appears without recreating the container.
       - /dev/snd:/dev/snd
+      # Host agent socket + PipeWire pulse socket (created by host/install.sh).
+      - /run/elmohtady:/run/elmohtady
     device_cgroup_rules:
       - "c 116:* rmw"
     group_add:
@@ -32,6 +34,8 @@ services:
       - WEATHER_LON=${WEATHER_LON:-5.4697}
       - AUDIO_CARD=${AUDIO_CARD:-D188A}
       - HUB_PUBLIC_URL=${HUB_PUBLIC_URL:-http://192.168.2.5}
+      - AGENT_SOCKET=/run/elmohtady/agent.sock
+      - PULSE_SOCKET=/run/elmohtady/pulse
     networks:
       - family
 

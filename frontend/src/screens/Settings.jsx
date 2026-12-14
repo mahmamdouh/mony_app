@@ -1,45 +1,15 @@
 import { useRef, useState } from 'react';
-import { Check, Globe, Languages, MapPin, RefreshCw, Smartphone, Speaker } from 'lucide-react';
+import { Globe, Languages, MapPin, RefreshCw, Smartphone, Speaker } from 'lucide-react';
 import { useI18n } from '../i18n';
 import useDragScroll from '../hooks/useDragScroll';
 import Header from '../components/Header';
+import { Choice, Section } from '../components/SettingsParts';
+import { BluetoothSection, DisplaySection, WifiSection } from '../components/SystemSettings';
 import { syncPrayers, testSpeaker } from '../api';
 
-function Section({ icon, title, hint, children }) {
-  const Icon = icon;
-  return (
-    <section className="card p-3 flex flex-col gap-2.5">
-      <div>
-        <h2 className="flex items-center gap-2 text-base font-black">
-          <Icon className="w-5 h-5 text-family-teal" />{title}
-        </h2>
-        {hint && <p className="text-xs text-white/60 mt-0.5">{hint}</p>}
-      </div>
-      {children}
-    </section>
-  );
-}
-
-function Choice({ active, onClick, children, disabled }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      className={`touch-btn flex-1 rounded-2xl px-3 py-2 flex items-center gap-2 text-start font-bold transition active:scale-[0.98] ${
-        active ? 'bg-family-gold text-family-ink' : 'bg-white/[0.07] ring-1 ring-white/10'
-      }`}
-    >
-      <span className={`w-6 h-6 shrink-0 rounded-full flex items-center justify-center ${active ? 'bg-family-ink/15' : 'ring-2 ring-white/25'}`}>
-        {active && <Check className="w-4 h-4" />}
-      </span>
-      <span className="min-w-0">{children}</span>
-    </button>
-  );
-}
-
 export default function Settings({
-  now, data, mosques, selectedMosqueId, switchingMosque, onSelectMosque, onBack, onSynced,
+  now, data, mosques, selectedMosqueId, switchingMosque, onSelectMosque, onBack, onSynced, output,
+  onTimeoutChange, onSleepNow,
 }) {
   const { t, lang, setLang } = useI18n();
   const [syncState, setSyncState] = useState('');
@@ -71,7 +41,7 @@ export default function Settings({
     <>
       <Header now={now} title={t('settings')} onBack={onBack} />
       <main ref={scrollRef} className="scroll-area flex-1 min-h-0 overflow-y-auto px-3 pb-3">
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid gap-3 md:grid-cols-2 items-start">
           <Section icon={Languages} title={t('language')}>
             <div className="flex gap-2">
               <Choice active={lang === 'ar'} onClick={() => setLang('ar')}>العربية</Choice>
@@ -89,6 +59,12 @@ export default function Settings({
               <Speaker className="w-5 h-5" />{testing ? t('testing') : t('testSpeaker')}
             </button>
           </Section>
+
+          <WifiSection />
+          <div className="flex flex-col gap-3">
+            <BluetoothSection output={output} />
+            <DisplaySection onTimeoutChange={onTimeoutChange} onSleepNow={onSleepNow} />
+          </div>
 
           <div className="md:col-span-2">
             <Section icon={MapPin} title={t('mosque')} hint={t('mosqueHint')}>

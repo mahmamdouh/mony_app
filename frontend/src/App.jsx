@@ -6,16 +6,23 @@ import AppViewer from './screens/AppViewer';
 import Quran from './screens/Quran';
 import Settings from './screens/Settings';
 import Listen from './screens/Listen';
+import Videos from './screens/Videos';
+import Calendar from './screens/Calendar';
 import VolumeDock from './components/VolumeDock';
 import NavBar from './components/NavBar';
-import { KIDS_APPS, LANG_KEY, RADIO_STATIONS } from './constants';
+import VideoPlayer from './components/VideoPlayer';
+import AlarmModal from './components/AlarmModal';
+import { OskProvider } from './components/Osk';
+import { IS_KIOSK, KIDS_APPS, LANG_KEY, RADIO_STATIONS } from './constants';
+import { dateKey } from './dates';
 import {
   getApps, getAudioStatus, getNow, getSongs, launchApp, playRadio, playSong, saveHubSettings,
-  selectMosque, setVolume as postVolume, stopAudio,
+  selectMosque, setDisplay, setVolume as postVolume, stopAudio,
 } from './api';
 
 const NOW_POLL_MS = 30_000;
 const AUDIO_POLL_MS = 4_000;
+const COMMAND_FRESH_MS = 20_000;
 
 export default function App() {
   const [lang, setLangState] = useState(() => localStorage.getItem(LANG_KEY) || 'ar');
@@ -30,9 +37,50 @@ export default function App() {
   const [activeApp, setActiveApp] = useState(null);
   const [appMessage, setAppMessage] = useState('');
   const [switchingMosque, setSwitchingMosque] = useState(false);
+  const [video, setVideo] = useState(null);
+  const [alarm, setAlarm] = useState(null);
+  const [asleep, setAsleep] = useState(false);
+  const [timeoutOverride, setTimeoutOverride] = useState(null);
+  const [calendarDay, setCalendarDay] = useState(null);
   const lastVolumeTouch = useRef(0);
   const volumeTimer = useRef(null);
   const preMuteVolume = useRef(50);
+  const lastCommand = useRef(null);
+  const lastActivity = useRef(Date.now());
+  const asleepRef = useRef(false);
+
+  const wake = useCallback(() => {
+    lastActivity.current = Date.now();
+    if (!asleepRef.current) return;
+    asleepRef.current = false;
+    setAsleep(false);
+    setDisplay({ on: true }).catch(() => {});
+  }, []);
+
+  const sleep = useCallback(() => {
+    if (!IS_KIOSK || asleepRef.current) return;
+    asleepRef.current = true;
+    setAsleep(true);
+    setDisplay({ on: false }).catch(() => {});
+  }, []);
+
+  const handleCommand = useCallback((cmd) => {
+    if (!cmd?.id || cmd.id === lastCommand.current) return;
+    const first = lastCommand.current === null;
+    lastCommand.current = cmd.id;
+    if (first && Date.now() - cmd.id > COMMAND_FRESH_MS) return;
+    if (cmd.type === 'alarm') {
+      wake();
+      setAlarm(cmd.payload);
+    } else if (IS_KIOSK && cmd.type === 'video') {
+      wake();
+      setVideo(cmd.payload);
+    } else if (IS_KIOSK && cmd.type === 'stopVideo') {
+      setVideo(null);
+    } else if (IS_KIOSK && cmd.type === 'wake') {
+      wake();
+    }
+  }, [wake]);
 
   const setLang = useCallback((next) => {
     setLangState(next);
@@ -63,10 +111,12 @@ export default function App() {
       if (status.volume && Date.now() - lastVolumeTouch.current > 3000) {
         setVolumeState(status.volume.level ?? 50);
       }
+      if (status.type === 'azan' || status.type === 'alarm') wake();
+      handleCommand(status.screen);
     } catch {
       // ignore transient errors
     }
-  }, []);
+  }, [wake, handleCommand]);
 
   const refreshAudioSoon = useCallback(() => {
     window.setTimeout(refreshAudio, 400);
@@ -87,6 +137,33 @@ export default function App() {
       window.clearInterval(clockId);
     };
   }, [refreshNow, refreshAudio]);
+
+  const savedTimeout = Number(data?.settings?.screenTimeout ?? 5);
+  const screenTimeout = timeoutOverride ?? savedTimeout;
+  const busyScreen = !!video || !!alarm || audio.type === 'azan' || audio.type === 'alarm';
+
+  useEffect(() => {
+    if (!IS_KIOSK) return undefined;
+    const touch = () => { lastActivity.current = Date.now(); };
+    window.addEventListener('pointerdown', touch, true);
+    window.addEventListener('keydown', touch, true);
+    return () => {
+      window.removeEventListener('pointerdown', touch, true);
+      window.removeEventListener('keydown', touch, true);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!IS_KIOSK || !screenTimeout) return undefined;
+    const id = window.setInterval(() => {
+      if (busyScreen) {
+        lastActivity.current = Date.now();
+      } else if (Date.now() - lastActivity.current > screenTimeout * 60_000) {
+        sleep();
+      }
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [screenTimeout, busyScreen, sleep]);
 
   const onVolume = useCallback((level) => {
     lastVolumeTouch.current = Date.now();
@@ -159,6 +236,26 @@ export default function App() {
     setScreen('viewer');
   };
 
+  const onPlayVideo = useCallback((v) => {
+    if (IS_KIOSK && audio.type !== 'none') stopAudio().catch(() => {});
+    setVideo(v);
+  }, [audio.type]);
+
+  const onDismissAlarm = useCallback(() => {
+    setAlarm(null);
+    if (audio.type === 'alarm') stopAudio().then(refreshAudioSoon).catch(() => {});
+  }, [audio.type, refreshAudioSoon]);
+
+  const onOpenCalendar = useCallback((day) => {
+    setCalendarDay(day);
+    setScreen('calendar');
+  }, []);
+
+  const navigate = useCallback((next) => {
+    if (next === 'calendar') setCalendarDay(dateKey(new Date()));
+    setScreen(next);
+  }, []);
+
   const station = audio.type === 'radio' ? RADIO_STATIONS.find((s) => s.url === audio.data) : null;
   const dockAudio = station ? { ...audio, label: lang === 'ar' ? station.nameAr : station.nameEn } : audio;
   let body;
@@ -182,8 +279,15 @@ export default function App() {
         switchingMosque={switchingMosque}
         onSelectMosque={onSelectMosque}
         onSynced={refreshNow}
+        output={audio.volume}
+        onTimeoutChange={setTimeoutOverride}
+        onSleepNow={sleep}
       />
     );
+  } else if (screen === 'videos') {
+    body = <Videos now={clock} onPlay={onPlayVideo} publicUrl={data?.settings?.publicUrl || window.location.origin} />;
+  } else if (screen === 'calendar') {
+    body = <Calendar key={calendarDay} now={clock} initialDay={calendarDay} onChanged={refreshNow} />;
   } else {
     body = (
       <Home
@@ -192,33 +296,49 @@ export default function App() {
         mosque={mosques.find((m) => m.id === selectedMosqueId) || mosques[0]}
         switchingMosque={switchingMosque}
         onSwitchMosque={onSwitchMosque}
+        onOpenCalendar={onOpenCalendar}
       />
     );
   }
 
   const fullScreen = screen === 'viewer';
 
+  if (asleep) {
+    // Backlight is off; the first touch only wakes the screen and is swallowed here.
+    return (
+      <div
+        className="fixed inset-0 bg-black cursor-none"
+        onPointerDown={(e) => e.preventDefault()}
+        onClick={wake}
+      />
+    );
+  }
+
   return (
     <I18nProvider lang={lang} setLang={setLang}>
-      <div className="family-bg app-root w-full flex flex-col" translate="no">
-        <div className="flex-1 min-h-0 flex">
-          {!fullScreen && <NavBar variant="rail" screen={screen} onNavigate={setScreen} />}
-          <div className="flex-1 min-w-0 min-h-0 flex flex-col">{body}</div>
+      <OskProvider>
+        <div className="family-bg app-root w-full flex flex-col" translate="no">
+          <div className="flex-1 min-h-0 flex">
+            {!fullScreen && <NavBar variant="rail" screen={screen} onNavigate={navigate} />}
+            <div className="flex-1 min-w-0 min-h-0 flex flex-col">{body}</div>
+          </div>
+          {!fullScreen && (
+            <>
+              <NavBar variant="bottom" screen={screen} onNavigate={navigate} />
+              <VolumeDock
+                audio={dockAudio}
+                volume={volume}
+                muted={volume === 0}
+                onVolume={onVolume}
+                onToggleMute={onToggleMute}
+                onStop={onStop}
+              />
+            </>
+          )}
         </div>
-        {!fullScreen && (
-          <>
-            <NavBar variant="bottom" screen={screen} onNavigate={setScreen} />
-            <VolumeDock
-              audio={dockAudio}
-              volume={volume}
-              muted={volume === 0}
-              onVolume={onVolume}
-              onToggleMute={onToggleMute}
-              onStop={onStop}
-            />
-          </>
-        )}
-      </div>
+        <VideoPlayer video={video} onClose={() => setVideo(null)} />
+        {alarm && <AlarmModal alarm={alarm} onDismiss={onDismissAlarm} />}
+      </OskProvider>
     </I18nProvider>
   );
 }

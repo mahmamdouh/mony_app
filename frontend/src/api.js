@@ -19,4 +19,40 @@ export const saveHubSettings = (body) => api.post('/api/hub/settings', body).the
 export const selectMosque = (id) => api.post('/api/mosques/select', { id }).then((r) => r.data);
 export const syncPrayers = () => api.post('/api/prayers/sync').then((r) => r.data);
 
+// System (host agent)
+const slow = { timeout: 130000 };
+export const getWifi = () => api.get('/api/system/wifi').then((r) => r.data);
+export const scanWifi = () => api.get('/api/system/wifi/scan', slow).then((r) => r.data);
+export const connectWifi = (ssid, password) => api.post('/api/system/wifi/connect', { ssid, password }, slow).then((r) => r.data);
+export const forgetWifi = (ssid) => api.post('/api/system/wifi/forget', { ssid }).then((r) => r.data);
+export const getBluetooth = () => api.get('/api/system/bluetooth', slow).then((r) => r.data);
+export const scanBluetooth = () => api.post('/api/system/bluetooth/scan', null, slow).then((r) => r.data);
+export const bluetoothAction = (action, mac) => api.post(`/api/system/bluetooth/${action}`, { mac }, slow).then((r) => r.data);
+export const getDisplay = () => api.get('/api/system/display').then((r) => r.data);
+export const setDisplay = (body) => api.post('/api/system/display', body).then((r) => r.data);
+
+// Screen commands
+export const showOnScreen = (body) => api.post('/api/screen/show', body).then((r) => r.data);
+
+// Videos
+export const getVideos = () => api.get('/api/videos').then((r) => r.data);
+export const uploadVideo = (file, { title, category }, onProgress) => api.post('/api/videos/upload', file, {
+  params: { filename: file.name, title, category },
+  headers: { 'Content-Type': 'application/octet-stream' },
+  timeout: 0,
+  onUploadProgress: (e) => onProgress?.(e.total ? e.loaded / e.total : 0),
+}).then((r) => r.data);
+export const updateVideo = (id, body) => api.patch(`/api/videos/${id}`, body).then((r) => r.data);
+export const deleteVideo = (id) => api.delete(`/api/videos/${id}`).then((r) => r.data);
+export const addVideoCategory = (name) => api.post('/api/videos/categories', { name }).then((r) => r.data);
+export const deleteVideoCategory = (name) => api.delete(`/api/videos/categories/${encodeURIComponent(name)}`).then((r) => r.data);
+
+// Calendar
+export const getEvents = (start, end) => api.get('/api/events', { params: { start, end } }).then((r) => r.data);
+export const addEvent = (body) => api.post('/api/events', body).then((r) => r.data);
+export const updateEvent = (id, body) => api.put(`/api/events/${id}`, body).then((r) => r.data);
+export const deleteEvent = (id) => api.delete(`/api/events/${id}`).then((r) => r.data);
+
+export const errorText = (err, fallback) => err?.response?.data?.detail || fallback;
+
 export default api;

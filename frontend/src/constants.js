@@ -35,6 +35,11 @@ export const RADIO_STATIONS = [
 
 export const LANG_KEY = 'elmohtady_lang';
 
+/** The Pi touchscreen loads the hub from localhost; phones use the LAN address. */
+const query = new URLSearchParams(window.location.search);
+export const IS_KIOSK = query.has('kiosk')
+  || (!query.has('phone') && ['localhost', '127.0.0.1'].includes(window.location.hostname));
+
 export const KIDS_APPS = [
   { id: 'gcompris', nameEn: 'GCompris', nameAr: 'جي كومبريس', kind: 'native', port: null, color: '#FF6B35' },
   { id: 'sugarizer', nameEn: 'Sugarizer', nameAr: 'سوجارايزر', kind: 'web', port: 8103, color: '#2EC4B6' },

@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,6 +6,8 @@ from pydantic import BaseModel
 from typing import Optional
 import os
 import json
+import http.client
+import socket
 import subprocess
 import threading
 import asyncio
@@ -75,8 +77,9 @@ async def lifespan(app: FastAPI):
     t2 = asyncio.create_task(prayer_scheduler())
     t3 = asyncio.create_task(daily_prayer_sync())
     t4 = asyncio.create_task(event_scheduler())
+    t5 = asyncio.create_task(apply_display_settings())
     yield
-    t1.cancel(); t2.cancel(); t3.cancel(); t4.cancel()
+    t1.cancel(); t2.cancel(); t3.cancel(); t4.cancel(); t5.cancel()
 
 
 app = FastAPI(title="Mony Hub", lifespan=lifespan)
@@ -169,6 +172,18 @@ def init_db():
         "ALTER TABLE mawaqit_settings ADD COLUMN city TEXT",
         "ALTER TABLE mawaqit_settings ADD COLUMN country TEXT",
         "ALTER TABLE mawaqit_settings ADD COLUMN method INTEGER DEFAULT 3",
+        "ALTER TABLE events ADD COLUMN alarm BOOLEAN DEFAULT 0",
+        "ALTER TABLE events ADD COLUMN remind_minutes INTEGER DEFAULT 0",
+        "ALTER TABLE events ADD COLUMN notes TEXT",
+        """CREATE TABLE IF NOT EXISTS videos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            category TEXT DEFAULT '',
+            filename TEXT NOT NULL,
+            size INTEGER DEFAULT 0,
+            created_at TEXT
+        )""",
+        "CREATE TABLE IF NOT EXISTS video_categories (name TEXT PRIMARY KEY)",
     ]
     for sql in migrations:
         try:
@@ -214,6 +229,8 @@ HADITH_DIR = os.path.join(SOUNDS_BASE, "Hadith")
 
 AUDIO_CARD = os.environ.get("AUDIO_CARD", "D188A")
 VLC_LOG = os.path.join(DATA_BASE, "cache", "vlc.log")
+PULSE_SOCKET = os.environ.get("PULSE_SOCKET", "/run/elmohtady/pulse")
+AGENT_SOCKET = os.environ.get("AGENT_SOCKET", "/run/elmohtady/agent.sock")
 
 
 def kill_current():
@@ -228,9 +245,16 @@ def kill_current():
         current_process = None
     current_playing_state = {"type": "none", "data": None}
 
+def _use_pulse() -> bool:
+    return os.path.exists(PULSE_SOCKET)
+
+
 def _vlc_base(play_and_exit: bool = False) -> list:
-    """cvlc args forced onto the default ALSA device (see /etc/asound.conf)."""
-    cmd = ["cvlc", "--aout=alsa", "--alsa-audio-device=default", "--no-video"]
+    """cvlc args: the host PipeWire (follows Bluetooth/USB routing) when shared, else the ALSA default."""
+    if _use_pulse():
+        cmd = ["cvlc", "--aout=pulse", "--no-video"]
+    else:
+        cmd = ["cvlc", "--aout=alsa", "--alsa-audio-device=default", "--no-video"]
     if play_and_exit:
         cmd.append("--play-and-exit")
     return cmd
@@ -243,7 +267,59 @@ def _spawn_vlc(cmd: list) -> subprocess.Popen:
         log = open(VLC_LOG, "w", encoding="utf-8", errors="ignore")
     except OSError:
         log = subprocess.DEVNULL
-    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log)
+    env = os.environ.copy()
+    if _use_pulse():
+        env["PULSE_SERVER"] = f"unix:{PULSE_SOCKET}"
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log, env=env)
+
+
+def _chime_path() -> str:
+    """Soft two-tone chime WAV, generated once into the cache."""
+    import math
+    import struct
+    import wave
+    path = os.path.join(DATA_BASE, "cache", "chime.wav")
+    if os.path.exists(path):
+        return path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    rate, frames = 22050, bytearray()
+    for freq, dur in ((880, 0.35), (660, 0.35), (880, 0.35), (1046, 0.6)):
+        n = int(rate * dur)
+        for i in range(n):
+            env = min(1.0, i / 400) * (1 - i / n) ** 1.5
+            frames += struct.pack("<h", int(14000 * env * math.sin(2 * math.pi * freq * i / rate)))
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+    return path
+
+
+def _tts_file(text: str, voice: Optional[str] = None, lang: str = "ar") -> Optional[str]:
+    """Speech file for text: edge-tts (cached mp3), else an espeak-ng wav."""
+    cache_dir = os.path.join(DATA_BASE, "cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    h = hashlib.md5(f"{voice}|{text}".encode("utf-8")).hexdigest()
+    mp3 = os.path.join(cache_dir, f"tts_{h}.mp3")
+    if os.path.exists(mp3) and os.path.getsize(mp3) > 0:
+        return mp3
+    cmd = ["edge-tts", "--text", text, "--write-media", mp3]
+    if voice:
+        cmd += ["--voice", voice]
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        if res.returncode == 0 and os.path.exists(mp3) and os.path.getsize(mp3) > 0:
+            return mp3
+    except Exception as e:
+        print(f"edge-tts failed: {e}")
+    wav = os.path.join(cache_dir, f"tts_{h}.wav")
+    try:
+        subprocess.run(["espeak-ng", "-v", "ar" if lang == "ar" else "en", "-w", wav, text],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        return wav if os.path.exists(wav) else None
+    except Exception:
+        return None
 
 
 def play_file_bg(path: str, label: Optional[str] = None):
@@ -256,27 +332,9 @@ def play_file_bg(path: str, label: Optional[str] = None):
 
 def play_tts_bg(text: str):
     """Generate and play TTS using edge-tts, falling back to espeak-ng."""
-    cache_dir = "/data/cache"
-    os.makedirs(cache_dir, exist_ok=True)
-    h = hashlib.md5(text.encode('utf-8')).hexdigest()
-    file_path = os.path.join(cache_dir, f"tts_{h}.mp3")
-    
-    if not os.path.exists(file_path):
-        print(f"Generating TTS for: {text}")
-        try:
-            res = subprocess.run(["edge-tts", "--text", text, "--write-media", file_path],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-            if res.returncode != 0:
-                raise Exception("edge-tts command returned non-zero exit code")
-        except Exception as e:
-            print(f"edge-tts failed: {e}. Falling back to espeak-ng.")
-            def _speak():
-                subprocess.run(["espeak-ng", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            threading.Thread(target=_speak, daemon=True).start()
-            return
-
-    if os.path.exists(file_path):
-        play_file_bg(file_path)
+    path = _tts_file(text)
+    if path:
+        play_file_bg(path)
 
 def stream_url_bg(url: str, kind: str = "radio", label: Optional[str] = None, meta: Optional[dict] = None):
     global current_process, current_playing_state
@@ -295,7 +353,7 @@ def playback_state() -> dict:
     """Current playback, reset to idle once the VLC process has exited on its own."""
     global current_playing_state
     proc = current_process
-    if current_playing_state.get("type") not in ("none", "azan") and (proc is None or proc.poll() is not None):
+    if current_playing_state.get("type") not in ("none", "azan", "alarm") and (proc is None or proc.poll() is not None):
         current_playing_state = {"type": "none", "data": None}
     return current_playing_state
 
@@ -304,11 +362,30 @@ def play_azan_and_resume(azan_path: str):
     TOP PRIORITY — preempts everything, plays azan to completion, then resumes.
     Call this from a daemon thread (it blocks until the Azan MP3 finishes).
     """
+    push_screen_command("wake")
+    play_priority_and_resume([azan_path], "azan", os.path.splitext(os.path.basename(azan_path))[0])
+
+
+def ring_event_alarm(label: str):
+    """Chime, spoken reminder, chime — preempting playback like the azan."""
+    lang = _hub_settings().get("language", "ar")
+    if lang == "ar":
+        speech = _tts_file(f"تذكير. {label}", "ar-EG-SalmaNeural", "ar")
+    else:
+        speech = _tts_file(f"Reminder. {label}", "en-GB-SoniaNeural", "en")
+    chime = _chime_path()
+    play_priority_and_resume([p for p in (chime, speech, chime) if p], "alarm", label)
+
+
+def play_priority_and_resume(paths: list, kind: str, label: str):
+    """Stop current playback, play paths to completion (blocking), then resume what was playing."""
     global current_process, current_playing_state
 
     # 1. Save what was playing BEFORE stopping it
     prev = current_playing_state.copy()
-    print(f"Azan preempting '{prev['type']}': {prev['data']}")
+    if prev.get("type") in ("azan", "alarm"):
+        prev = {"type": "none", "data": None}
+    print(f"{kind} preempting '{prev['type']}': {prev['data']}")
 
     # 2. Hard-stop current playback (without resetting state via kill_current,
     #    so we manage state manually here)
@@ -320,17 +397,20 @@ def play_azan_and_resume(azan_path: str):
             except subprocess.TimeoutExpired:
                 current_process.kill()
         current_process = None
-    current_playing_state = {"type": "azan", "data": azan_path, "label": os.path.splitext(os.path.basename(azan_path))[0]}
+    current_playing_state = {"type": kind, "data": paths[0], "label": label}
 
-    # 3. Play Azan and WAIT (blocking) until it finishes
-    cmd = _vlc_base(play_and_exit=True) + [azan_path]
+    # 3. Play and WAIT (blocking) until it finishes
+    cmd = _vlc_base(play_and_exit=True) + list(paths)
     with process_lock:
         proc = _spawn_vlc(cmd)
         current_process = proc
-    proc.wait()  # block here until Azan MP3 ends
+    proc.wait()
 
+    # Stopped by the user or replaced by another priority sound: don't resume over it.
+    if current_process is not proc:
+        return
     current_playing_state = {"type": "none", "data": None}
-    print(f"Azan finished. Resuming: {prev}")
+    print(f"{kind} finished. Resuming: {prev}")
 
     # 4. Resume previous playback
     if prev["type"] in ("radio", "quran") and prev["data"]:
@@ -398,6 +478,9 @@ class EventModel(BaseModel):
     sound_file: Optional[str] = None
     use_tts: Optional[bool] = False
     tts_text: Optional[str] = None
+    alarm: Optional[bool] = False
+    remind_minutes: Optional[int] = 0
+    notes: Optional[str] = None
 
 class MawaqitSettings(BaseModel):
     mosque_uuid: Optional[str] = None
@@ -438,13 +521,8 @@ def test_speaker():
         threading.Thread(target=play_file_bg,
                          args=(os.path.join(INTRO_DIR, sorted(files)[0]),)).start()
         return {"status": "ok", "method": "intro"}
-
-    def _tone():
-        kill_current()
-        subprocess.run(["speaker-test", "-D", "default", "-t", "sine", "-f", "660", "-l", "1", "-c", "2"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-    threading.Thread(target=_tone, daemon=True).start()
-    return {"status": "ok", "method": "tone"}
+    threading.Thread(target=play_file_bg, args=(_chime_path(), "Test"), daemon=True).start()
+    return {"status": "ok", "method": "chime"}
 
 # ── Radio ─────────────────────────────────────────────────────────────────────
 @app.post("/api/radio")
@@ -548,13 +626,25 @@ def _read_volume() -> dict:
     return {"level": 50, "muted": False, "control": None, "card": None}
 
 
+def _volume_info() -> dict:
+    """Volume of the active output (PipeWire via the host agent), else the ALSA mixer."""
+    info = agent_try("GET", "/audio", timeout=6)
+    if info and info.get("sink"):
+        return {"level": info.get("level", 50), "muted": info.get("muted", False),
+                "output": info.get("output"), "outputName": info.get("outputName")}
+    return {**_read_volume(), "output": "usb", "outputName": None}
+
+
 @app.get("/api/volume")
 def get_volume():
-    return _read_volume()
+    return _volume_info()
 
 @app.post("/api/volume")
 def set_volume(req: VolumeRequest):
     level = max(0, min(100, req.level))
+    info = agent_try("POST", "/audio/volume", {"level": level}, timeout=6)
+    if info and info.get("sink"):
+        return {"status": "ok", "level": info.get("level", level), "output": info.get("output")}
     for card, control in _mixer_candidates():
         try:
             res = subprocess.run(["amixer", "-M", *card, "sset", control, f"{level}%", "unmute"],
@@ -611,18 +701,33 @@ def toggle_alarm(alarm_id: int):
 
 # ── Events ────────────────────────────────────────────────────────────────────
 @app.get("/api/events")
-def get_events():
+def get_events(start: Optional[str] = None, end: Optional[str] = None):
+    """Events ordered by time; optional [start, end) range as YYYY-MM-DD."""
+    sql, args = "SELECT * FROM events", []
+    if start and end:
+        sql += " WHERE datetime >= ? AND datetime < ?"
+        args = [start, end]
     with get_db() as db:
-        return [dict(r) for r in db.execute(
-            "SELECT * FROM events ORDER BY datetime ASC"
-        ).fetchall()]
+        return [dict(r) for r in db.execute(sql + " ORDER BY datetime ASC", args).fetchall()]
 
 @app.post("/api/events")
 def add_event(event: EventModel):
     with get_db() as db:
+        cur = db.execute(
+            "INSERT INTO events (datetime, label, sound_file, use_tts, tts_text, notified, alarm, remind_minutes, notes) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
+            (event.datetime, event.label, event.sound_file, int(event.use_tts or False), event.tts_text,
+             int(bool(event.alarm)), int(event.remind_minutes or 0), event.notes)
+        )
+        db.commit()
+        return {"status": "ok", "id": cur.lastrowid}
+
+@app.put("/api/events/{event_id}")
+def update_event(event_id: int, event: EventModel):
+    with get_db() as db:
         db.execute(
-            "INSERT INTO events (datetime, label, sound_file, use_tts, tts_text, notified) VALUES (?, ?, ?, ?, ?, 0)",
-            (event.datetime, event.label, event.sound_file, int(event.use_tts or False), event.tts_text)
+            "UPDATE events SET datetime=?, label=?, alarm=?, remind_minutes=?, notes=?, notified=0 WHERE id=?",
+            (event.datetime, event.label, int(bool(event.alarm)), int(event.remind_minutes or 0), event.notes, event_id)
         )
         db.commit()
     return {"status": "ok"}
@@ -1159,40 +1264,40 @@ async def daily_prayer_sync():
             await asyncio.sleep(120)
 
 async def event_scheduler():
-    """Background task: wakes every minute, fires any due event, plays sound or TTS."""
+    """Every minute: ring the alarm of events whose reminder time has arrived."""
     print("Event scheduler started")
     while True:
         now = datetime.now()
-        current_minute = now.strftime("%Y-%m-%dT%H:%M")
         try:
             with get_db() as db:
-                rows = db.execute(
-                    "SELECT * FROM events WHERE datetime LIKE ? AND notified = 0",
-                    (f"{current_minute}%",)
-                ).fetchall()
-                due = [dict(r) for r in rows]
+                rows = [dict(r) for r in db.execute(
+                    "SELECT * FROM events WHERE alarm = 1 AND notified = 0"
+                ).fetchall()]
 
-            for event in due:
-                print(f"Event firing: '{event['label']}'")
+            for event in rows:
+                try:
+                    at = datetime.strptime(event["datetime"][:16], "%Y-%m-%dT%H:%M")
+                except ValueError:
+                    continue
+                ring_at = at - timedelta(minutes=int(event.get("remind_minutes") or 0))
+                if ring_at > now:
+                    continue
                 with get_db() as db:
                     db.execute("UPDATE events SET notified = 1 WHERE id = ?", (event["id"],))
                     db.commit()
-
-                use_tts = event.get("use_tts", 0)
-                tts_text = event.get("tts_text") or event.get("label") or "Event"
-                sound = event.get("sound_file")
-                path  = resolve_sound_path(sound) if sound else None
-
-                if use_tts:
-                    threading.Thread(target=play_tts_bg, args=(tts_text,), daemon=True).start()
-                elif path:
-                    threading.Thread(target=play_file_bg, args=(path,), daemon=True).start()
-                else:
-                    threading.Thread(target=play_tts_bg, args=(tts_text,), daemon=True).start()
+                # Skip alarms missed while the hub was off (more than 5 minutes late).
+                if (now - ring_at).total_seconds() > 300:
+                    continue
+                print(f"Event alarm: '{event['label']}'")
+                push_screen_command("alarm", {
+                    "id": event["id"], "label": event["label"], "datetime": event["datetime"],
+                    "remind": int(event.get("remind_minutes") or 0),
+                })
+                threading.Thread(target=ring_event_alarm, args=(event["label"],), daemon=True).start()
         except Exception as e:
             print(f"Event scheduler error: {e}")
 
-        await asyncio.sleep(60 - datetime.now().second)
+        await asyncio.sleep(max(1, 60 - datetime.now().second))
 
 
 # ── Prayer API ─────────────────────────────────────────────────────────────────
@@ -1244,6 +1349,8 @@ HUB_DEFAULTS = {
     "language": "ar",
     "mosque": MOSQUES[0]["id"],
     "publicUrl": os.environ.get("HUB_PUBLIC_URL", ""),
+    "brightness": "100",
+    "screenTimeout": "5",
 }
 
 _hijri_cache = {"date": None, "data": {}}
@@ -1544,6 +1651,7 @@ async def hub_now():
         "prayerSource": _prayer_source_payload(),
         "weather": await asyncio.to_thread(_fetch_weather),
         "audio": playback_state(),
+        "agenda": _agenda(now),
         "settings": _hub_settings(),
         "mosques": MOSQUES,
         "app": "Elmohtady Family",
@@ -1631,7 +1739,7 @@ def list_kids_apps():
 
 @app.get("/api/audio/status")
 def audio_status():
-    return {**playback_state(), "volume": _read_volume()}
+    return {**playback_state(), "volume": _volume_info(), "screen": screen_command}
 
 
 @app.get("/api/audio/log")
@@ -1736,6 +1844,310 @@ def launch_kids_app(app_id: str):
         return {"status": "not_installed", "app": app_id, "message": f"{cmd[0]} is not installed on the host"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
+
+# ── Host agent (Wi-Fi, Bluetooth, audio routing, backlight) ──────────────
+class _AgentConnection(http.client.HTTPConnection):
+    def __init__(self, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(AGENT_SOCKET)
+        self.sock = sock
+
+
+def agent_call(method: str, path: str, body: Optional[dict] = None, timeout: float = 20) -> dict:
+    if not os.path.exists(AGENT_SOCKET):
+        raise HTTPException(status_code=503, detail="Host agent is not installed")
+    conn = _AgentConnection(timeout)
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        payload = json.loads(resp.read() or b"{}")
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        raise HTTPException(status_code=503, detail=f"Host agent unavailable: {e}")
+    finally:
+        conn.close()
+    if resp.status >= 400:
+        raise HTTPException(status_code=400 if resp.status < 500 else 502,
+                            detail=payload.get("error") or "Host agent error")
+    return payload
+
+
+def agent_try(method: str, path: str, body: Optional[dict] = None, timeout: float = 10) -> Optional[dict]:
+    try:
+        return agent_call(method, path, body, timeout)
+    except HTTPException:
+        return None
+
+
+class WifiConnectRequest(BaseModel):
+    ssid: str
+    password: Optional[str] = None
+
+
+class BtDeviceRequest(BaseModel):
+    mac: str
+
+
+class DisplayRequest(BaseModel):
+    brightness: Optional[int] = None
+    on: Optional[bool] = None
+    screenTimeout: Optional[int] = None
+
+
+@app.get("/api/system/wifi")
+def system_wifi_status():
+    return agent_call("GET", "/wifi/status")
+
+
+@app.get("/api/system/wifi/scan")
+def system_wifi_scan():
+    return agent_call("GET", "/wifi/scan", timeout=40)
+
+
+@app.post("/api/system/wifi/connect")
+def system_wifi_connect(req: WifiConnectRequest):
+    return agent_call("POST", "/wifi/connect", {"ssid": req.ssid, "password": req.password or None}, timeout=90)
+
+
+@app.post("/api/system/wifi/forget")
+def system_wifi_forget(req: WifiConnectRequest):
+    return agent_call("POST", "/wifi/forget", {"ssid": req.ssid})
+
+
+@app.get("/api/system/bluetooth")
+def system_bt_devices():
+    devices = agent_call("GET", "/bt/devices", timeout=30)
+    return {**devices, "audio": agent_try("GET", "/audio", timeout=6)}
+
+
+@app.post("/api/system/bluetooth/scan")
+def system_bt_scan():
+    return agent_call("POST", "/bt/scan", {"seconds": 12}, timeout=60)
+
+
+@app.post("/api/system/bluetooth/{action}")
+def system_bt_action(action: str, req: BtDeviceRequest):
+    if action not in ("connect", "disconnect", "remove"):
+        raise HTTPException(status_code=404, detail="Unknown action")
+    res = agent_call("POST", f"/bt/{action}", {"mac": req.mac}, timeout=120)
+    return {**res, "audio": agent_try("GET", "/audio", timeout=6)}
+
+
+@app.get("/api/system/display")
+def system_display():
+    settings = _hub_settings()
+    status = agent_try("GET", "/display", timeout=5) or {"available": False, "on": True}
+    return {**status, "brightness": int(settings.get("brightness") or 100),
+            "screenTimeout": int(settings.get("screenTimeout") or 0)}
+
+
+@app.post("/api/system/display")
+def system_display_set(req: DisplayRequest):
+    body = {}
+    if req.brightness is not None:
+        level = max(5, min(100, int(req.brightness)))
+        _save_hub_setting("brightness", str(level))
+        body["brightness"] = level
+    if req.screenTimeout is not None:
+        _save_hub_setting("screenTimeout", str(max(0, int(req.screenTimeout))))
+    if req.on is not None:
+        body["on"] = req.on
+        if req.on:
+            body.setdefault("brightness", int(_hub_settings().get("brightness") or 100))
+    if body:
+        agent_try("POST", "/display", body, timeout=5)
+    return system_display()
+
+
+async def apply_display_settings():
+    """Restore the saved brightness once the host agent is reachable after boot."""
+    for _ in range(30):
+        level = int(_hub_settings().get("brightness") or 100)
+        if await asyncio.to_thread(agent_try, "POST", "/display", {"brightness": level, "on": True}, 5):
+            return
+        await asyncio.sleep(10)
+
+
+# ── Screen commands (phone → kiosk: cast video, alarms, wake) ────────────
+screen_command: dict = {"id": 0, "type": None, "payload": None}
+
+
+def push_screen_command(kind: str, payload: Optional[dict] = None):
+    global screen_command
+    screen_command = {"id": int(time_module.time() * 1000), "type": kind, "payload": payload or {}}
+
+
+class ScreenCommandRequest(BaseModel):
+    type: str
+    videoId: Optional[int] = None
+
+
+@app.post("/api/screen/show")
+def screen_show(req: ScreenCommandRequest):
+    if req.type == "video":
+        video = _video_row(req.videoId)
+        if not video:
+            raise HTTPException(status_code=404, detail="Video not found")
+        kill_current()
+        push_screen_command("video", video)
+    elif req.type in ("stopVideo", "wake"):
+        push_screen_command(req.type)
+    else:
+        raise HTTPException(status_code=400, detail="Unknown screen command")
+    return {"status": "ok", "command": screen_command}
+
+
+# ── Agenda ───────────────────────────────────────────────────────────────
+def _agenda(now: datetime) -> list:
+    """Events from today through the day after tomorrow."""
+    start = now.strftime("%Y-%m-%d")
+    end = (now + timedelta(days=3)).strftime("%Y-%m-%d")
+    try:
+        with get_db() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT id, datetime, label, alarm, remind_minutes, notes FROM events "
+                "WHERE datetime >= ? AND datetime < ? ORDER BY datetime ASC", (start, end)
+            ).fetchall()]
+    except Exception as e:
+        print(f"agenda error: {e}")
+        return []
+
+
+# ── Videos ───────────────────────────────────────────────────────────────
+VIDEOS_DIR = os.path.join(DATA_BASE, "videos")
+VIDEO_EXTS = {".mp4", ".m4v", ".webm", ".mkv", ".mov", ".ogv"}
+os.makedirs(VIDEOS_DIR, exist_ok=True)
+
+
+def _video_payload(row) -> dict:
+    v = dict(row)
+    v["url"] = f"/media/videos/{urllib.parse.quote(v['filename'])}"
+    return v
+
+
+def _video_row(video_id: Optional[int]) -> Optional[dict]:
+    if video_id is None:
+        return None
+    with get_db() as db:
+        row = db.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
+    return _video_payload(row) if row else None
+
+
+def _add_category(db, name: str):
+    if name:
+        db.execute("INSERT OR IGNORE INTO video_categories (name) VALUES (?)", (name,))
+
+
+class VideoUpdateRequest(BaseModel):
+    title: Optional[str] = None
+    category: Optional[str] = None
+
+
+class CategoryRequest(BaseModel):
+    name: str
+
+
+@app.get("/api/videos")
+def list_videos():
+    with get_db() as db:
+        videos = [_video_payload(r) for r in db.execute("SELECT * FROM videos ORDER BY id DESC").fetchall()]
+        cats = [r["name"] for r in db.execute("SELECT name FROM video_categories ORDER BY name").fetchall()]
+    for v in videos:
+        if v["category"] and v["category"] not in cats:
+            cats.append(v["category"])
+    return {"videos": videos, "categories": cats}
+
+
+@app.post("/api/videos/upload")
+async def upload_video(request: Request, filename: str, title: str = "", category: str = ""):
+    """Raw request body = the video file (streamed straight to disk, no multipart spooling)."""
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in VIDEO_EXTS:
+        raise HTTPException(status_code=400, detail="Unsupported video type")
+    stored = f"{int(time_module.time() * 1000)}{ext}"
+    dest = os.path.join(VIDEOS_DIR, stored)
+    tmp = dest + ".part"
+    size = 0
+    try:
+        with open(tmp, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+                size += len(chunk)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise HTTPException(status_code=400, detail="Upload interrupted")
+    if size == 0:
+        os.remove(tmp)
+        raise HTTPException(status_code=400, detail="Empty file")
+    os.replace(tmp, dest)
+    title = title.strip() or os.path.splitext(os.path.basename(filename))[0]
+    category = category.strip()
+    with get_db() as db:
+        cur = db.execute(
+            "INSERT INTO videos (title, category, filename, size, created_at) VALUES (?, ?, ?, ?, ?)",
+            (title, category, stored, size, datetime.now().isoformat(timespec="seconds")))
+        _add_category(db, category)
+        db.commit()
+        video_id = cur.lastrowid
+    return _video_row(video_id)
+
+
+@app.patch("/api/videos/{video_id}")
+def update_video(video_id: int, req: VideoUpdateRequest):
+    if not _video_row(video_id):
+        raise HTTPException(status_code=404, detail="Video not found")
+    with get_db() as db:
+        if req.title is not None and req.title.strip():
+            db.execute("UPDATE videos SET title = ? WHERE id = ?", (req.title.strip(), video_id))
+        if req.category is not None:
+            db.execute("UPDATE videos SET category = ? WHERE id = ?", (req.category.strip(), video_id))
+            _add_category(db, req.category.strip())
+        db.commit()
+    return _video_row(video_id)
+
+
+@app.delete("/api/videos/{video_id}")
+def delete_video(video_id: int):
+    video = _video_row(video_id)
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+    path = os.path.join(VIDEOS_DIR, video["filename"])
+    if os.path.exists(path):
+        os.remove(path)
+    with get_db() as db:
+        db.execute("DELETE FROM videos WHERE id = ?", (video_id,))
+        db.commit()
+    return {"status": "ok"}
+
+
+@app.post("/api/videos/categories")
+def add_video_category(req: CategoryRequest):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name required")
+    with get_db() as db:
+        _add_category(db, name)
+        db.commit()
+    return list_videos()
+
+
+@app.delete("/api/videos/categories/{name}")
+def delete_video_category(name: str):
+    with get_db() as db:
+        db.execute("DELETE FROM video_categories WHERE name = ?", (name,))
+        db.execute("UPDATE videos SET category = '' WHERE category = ?", (name,))
+        db.commit()
+    return list_videos()
+
+
+app.mount("/media/videos", StaticFiles(directory=VIDEOS_DIR), name="videos")
 
 
 # ── Serve frontend ───────────────────────────────────────────────────────
