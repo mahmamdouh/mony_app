@@ -18,6 +18,7 @@ import urllib.request
 from contextlib import contextmanager, asynccontextmanager
 from datetime import datetime, timedelta
 import hashlib
+import signal
 
 
 # ── Alarm Scheduler (defined early so lifespan can reference it) ───────────────
@@ -205,7 +206,17 @@ def get_db():
 
 # ── Audio state ──────────────────────────────────────────────────────────────
 current_process: Optional[subprocess.Popen] = None
+priority_process: Optional[subprocess.Popen] = None
 process_lock = threading.Lock()
+
+# Bumped on every user play/stop so a Quran chain cannot restart the old surah.
+playback_generation = 0
+# Bumped when a new priority sound (azan/alarm) or a user play cancels the previous one.
+priority_token = 0
+priority_depth = 0
+priority_active = False
+# Original volume while Azan has raised a quiet speaker. Restored by the last priority sound.
+azan_volume_saved: Optional[dict] = None
 
 # Tracks what is currently playing so Azan can resume it afterwards
 # { "type": "none" | "radio" | "song" | "azan" | "quran",  "data": url_or_path }
@@ -233,17 +244,121 @@ PULSE_SOCKET = os.environ.get("PULSE_SOCKET", "/run/elmohtady/pulse")
 AGENT_SOCKET = os.environ.get("AGENT_SOCKET", "/run/elmohtady/agent.sock")
 
 
+def _alive(proc: Optional[subprocess.Popen]) -> bool:
+    return proc is not None and proc.poll() is None
+
+
+def _signal_tree(proc: subprocess.Popen, sig: int):
+    """Signal cvlc and any child it spawned in its own session."""
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.send_signal(sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _halt_proc(proc: Optional[subprocess.Popen]):
+    """Stop a cvlc process, continuing it first if Azan had frozen it."""
+    if not _alive(proc):
+        return
+    if hasattr(signal, "SIGCONT"):
+        _signal_tree(proc, signal.SIGCONT)
+    _signal_tree(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=3)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    _signal_tree(proc, signal.SIGKILL)
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _pause_proc(proc: Optional[subprocess.Popen]) -> bool:
+    """Freeze playback in place so it can continue from the same moment."""
+    if not _alive(proc) or not hasattr(signal, "SIGSTOP"):
+        return False
+    try:
+        _signal_tree(proc, signal.SIGSTOP)
+        return _alive(proc)
+    except Exception as e:
+        print(f"pause failed: {e}")
+        return False
+
+
+def _resume_proc(proc: Optional[subprocess.Popen]) -> bool:
+    if not _alive(proc) or not hasattr(signal, "SIGCONT"):
+        return False
+    try:
+        _signal_tree(proc, signal.SIGCONT)
+        return _alive(proc)
+    except Exception as e:
+        print(f"resume failed: {e}")
+        return False
+
+
+def _stop_kiosk_video():
+    """A new speaker sound replaces video on the kiosk. Defined later; safe at call time."""
+    if screen_command.get("type") in ("video", "pauseMedia"):
+        push_screen_command("stopVideo")
+
+
 def kill_current():
-    global current_process, current_playing_state
+    """Stop every speaker sound and cancel a Quran chain or an Azan resume."""
+    _claim_playback({"type": "none", "data": None})
+
+
+def _claim_playback(state: dict, interrupt_screen: bool = True) -> int:
+    """One owner at a time: stop the previous cvlc, then publish the new state."""
+    global current_process, priority_process, playback_generation, priority_token
+    global priority_active, current_playing_state
     with process_lock:
-        if current_process and current_process.poll() is None:
-            current_process.terminate()
-            try:
-                current_process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                current_process.kill()
+        playback_generation += 1
+        priority_token += 1
+        priority_active = False
+        gen = playback_generation
+        old = current_process
+        prio = priority_process
         current_process = None
-    current_playing_state = {"type": "none", "data": None}
+        priority_process = None
+        current_playing_state = dict(state)
+        _halt_proc(old)
+        _halt_proc(prio)
+    if interrupt_screen:
+        _stop_kiosk_video()
+    return gen
+
+
+def _start_owned(state: dict, cmd: list, interrupt_screen: bool = True,
+                 generation: Optional[int] = None):
+    """Start cvlc for this state. A newer play wins; the loser is stopped."""
+    global current_process, current_playing_state
+    if generation is None:
+        gen = _claim_playback(state, interrupt_screen=interrupt_screen)
+    else:
+        gen = generation
+        with process_lock:
+            if gen != playback_generation or priority_active:
+                return gen, None
+            current_playing_state = dict(state)
+    proc = _spawn_vlc(cmd)
+    with process_lock:
+        if gen != playback_generation or priority_active:
+            reject = proc
+            proc = None
+        else:
+            current_process = proc
+            reject = None
+    if reject is not None:
+        _halt_proc(reject)
+    return gen, proc
 
 def _use_pulse() -> bool:
     return os.path.exists(PULSE_SOCKET)
@@ -270,7 +385,10 @@ def _spawn_vlc(cmd: list) -> subprocess.Popen:
     env = os.environ.copy()
     if _use_pulse():
         env["PULSE_SERVER"] = f"unix:{PULSE_SOCKET}"
-    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log, env=env)
+    kwargs = {}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log, env=env, **kwargs)
 
 
 def _chime_path() -> str:
@@ -322,13 +440,10 @@ def _tts_file(text: str, voice: Optional[str] = None, lang: str = "ar") -> Optio
         return None
 
 
-def play_file_bg(path: str, label: Optional[str] = None):
-    global current_process, current_playing_state
-    kill_current()
-    current_playing_state = {"type": "song", "data": path, "label": label or os.path.basename(path)}
+def play_file_bg(path: str, label: Optional[str] = None, interrupt_screen: bool = True):
+    state = {"type": "song", "data": path, "label": label or os.path.basename(path)}
     cmd = _vlc_base(play_and_exit=True) + [path]
-    with process_lock:
-        current_process = _spawn_vlc(cmd)
+    _start_owned(state, cmd, interrupt_screen=interrupt_screen)
 
 def play_tts_bg(text: str):
     """Generate and play TTS using edge-tts, falling back to espeak-ng."""
@@ -336,13 +451,11 @@ def play_tts_bg(text: str):
     if path:
         play_file_bg(path)
 
-def stream_url_bg(url: str, kind: str = "radio", label: Optional[str] = None, meta: Optional[dict] = None):
-    global current_process, current_playing_state
-    kill_current()
-    current_playing_state = {"type": kind, "data": url, "label": label, **(meta or {})}
+def stream_url_bg(url: str, kind: str = "radio", label: Optional[str] = None,
+                  meta: Optional[dict] = None, interrupt_screen: bool = True):
+    state = {"type": kind, "data": url, "label": label, **(meta or {})}
     cmd = _vlc_base(play_and_exit=(kind == "quran")) + [url]
-    with process_lock:
-        current_process = _spawn_vlc(cmd)
+    _start_owned(state, cmd, interrupt_screen=interrupt_screen)
 
 
 def stream_radio_bg(url: str, label: Optional[str] = None):
@@ -352,18 +465,79 @@ def stream_radio_bg(url: str, label: Optional[str] = None):
 def playback_state() -> dict:
     """Current playback, reset to idle once the VLC process has exited on its own."""
     global current_playing_state
-    proc = current_process
-    if current_playing_state.get("type") not in ("none", "azan", "alarm") and (proc is None or proc.poll() is not None):
-        current_playing_state = {"type": "none", "data": None}
-    return current_playing_state
+    with process_lock:
+        proc = current_process
+        state = current_playing_state
+        if state.get("type") not in ("none", "azan", "alarm") and (proc is None or proc.poll() is not None):
+            current_playing_state = {"type": "none", "data": None}
+            state = current_playing_state
+        return dict(state)
+
+def _remember_and_raise_volume():
+    """Azan is heard: a quiet or muted speaker is raised to 70% until Azan ends."""
+    global azan_volume_saved
+    try:
+        info = _volume_info()
+        level = int(info.get("level") if info.get("level") is not None else 0)
+        muted = bool(info.get("muted"))
+    except Exception as e:
+        print(f"Azan volume read failed: {e}")
+        return
+    with process_lock:
+        if azan_volume_saved is None and (level < 70 or muted):
+            azan_volume_saved = {"level": level, "muted": muted}
+            should_raise = True
+        else:
+            should_raise = False
+    if not should_raise:
+        return
+    result = _apply_volume(70, muted=False)
+    print(f"Azan volume {level}% muted={muted} -> 70% ({result.get('status')})")
+
+
+def _restore_saved_volume():
+    """Put the speaker back. Nested Azan/alarm calls share one saved level."""
+    global azan_volume_saved
+    with process_lock:
+        saved = azan_volume_saved
+        azan_volume_saved = None
+    if not saved:
+        return
+    result = _apply_volume(saved["level"], muted=saved.get("muted"))
+    print(f"Volume restored to {saved['level']}% muted={saved.get('muted')} ({result.get('status')})")
+
+
+def _restart_saved(prev: dict):
+    """Start a saved radio, surah, or song again after a priority sound."""
+    kind = prev.get("type")
+    data = prev.get("data")
+    if kind not in ("radio", "quran", "song") or not data:
+        return
+    if kind == "quran" and prev.get("reciter_id") and prev.get("surah"):
+        threading.Thread(
+            target=_play_quran_continuous,
+            args=(str(prev["reciter_id"]), int(prev["surah"])),
+            kwargs={"interrupt_screen": False},
+            daemon=True,
+        ).start()
+        return
+    if kind in ("radio", "quran"):
+        meta = {k: v for k, v in prev.items() if k not in ("type", "data", "label")}
+        stream_url_bg(data, kind, prev.get("label"), meta, interrupt_screen=False)
+        return
+    if kind == "song" and os.path.exists(str(data)):
+        play_file_bg(str(data), prev.get("label"), interrupt_screen=False)
+
 
 def play_azan_and_resume(azan_path: str):
     """
-    TOP PRIORITY — preempts everything, plays azan to completion, then resumes.
-    Call this from a daemon thread (it blocks until the Azan MP3 finishes).
+    TOP PRIORITY — pauses whatever is playing, plays azan to completion, then resumes.
+    A quiet speaker is raised to 70% for the azan and restored afterwards.
+    Call this from a daemon thread (it blocks until the Azan file finishes).
     """
-    push_screen_command("wake")
-    play_priority_and_resume([azan_path], "azan", os.path.splitext(os.path.basename(azan_path))[0])
+    play_priority_and_resume(
+        [azan_path], "azan", os.path.splitext(os.path.basename(azan_path))[0], bump_volume=True,
+    )
 
 
 def ring_event_alarm(label: str):
@@ -377,48 +551,123 @@ def ring_event_alarm(label: str):
     play_priority_and_resume([p for p in (chime, speech, chime) if p], "alarm", label)
 
 
-def play_priority_and_resume(paths: list, kind: str, label: str):
-    """Stop current playback, play paths to completion (blocking), then resume what was playing."""
-    global current_process, current_playing_state
+def play_priority_and_resume(paths: list, kind: str, label: str, bump_volume: bool = False):
+    """Pause or stop current playback, play paths to completion, then resume what was playing."""
+    global current_process, priority_process, current_playing_state
+    global priority_token, priority_depth, priority_active, playback_generation
 
-    # 1. Save what was playing BEFORE stopping it
-    prev = current_playing_state.copy()
-    if prev.get("type") in ("azan", "alarm"):
-        prev = {"type": "none", "data": None}
-    print(f"{kind} preempting '{prev['type']}': {prev['data']}")
-
-    # 2. Hard-stop current playback (without resetting state via kill_current,
-    #    so we manage state manually here)
-    with process_lock:
-        if current_process and current_process.poll() is None:
-            current_process.terminate()
-            try:
-                current_process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                current_process.kill()
-        current_process = None
-    current_playing_state = {"type": kind, "data": paths[0], "label": label}
-
-    # 3. Play and WAIT (blocking) until it finishes
-    cmd = _vlc_base(play_and_exit=True) + list(paths)
-    with process_lock:
-        proc = _spawn_vlc(cmd)
-        current_process = proc
-    proc.wait()
-
-    # Stopped by the user or replaced by another priority sound: don't resume over it.
-    if current_process is not proc:
+    if not paths:
         return
-    current_playing_state = {"type": "none", "data": None}
-    print(f"{kind} finished. Resuming: {prev}")
 
-    # 4. Resume previous playback
-    if prev["type"] in ("radio", "quran") and prev["data"]:
-        meta = {k: v for k, v in prev.items() if k not in ("type", "data", "label")}
-        stream_url_bg(prev["data"], prev["type"], prev.get("label"), meta)
-    elif prev["type"] == "song" and prev["data"]:
-        if os.path.exists(prev["data"]):
-            play_file_bg(prev["data"], prev.get("label"))
+    my_token = None
+    paused_proc = None
+    azan_proc = None
+    paused_video = False
+    resume_state = {"type": "none", "data": None}
+    try:
+        if bump_volume:
+            _remember_and_raise_volume()
+        video_on = screen_command.get("type") == "video"
+        if kind == "azan" and video_on:
+            paused_video = True
+            push_screen_command("pauseMedia")
+        elif kind == "azan":
+            push_screen_command("wake")
+
+        with process_lock:
+            priority_depth += 1
+            priority_token += 1
+            my_token = priority_token
+            priority_active = True
+            prev = dict(current_playing_state)
+            if prev.get("type") not in ("radio", "quran", "song"):
+                prev = {"type": "none", "data": None}
+            resume_state = prev
+            proc = current_process
+            old_prio = priority_process
+            priority_process = None
+            current_playing_state = {"type": kind, "data": paths[0], "label": label}
+            can_pause = prev.get("type") in ("quran", "song") and _alive(proc) and hasattr(signal, "SIGSTOP")
+
+        print(f"{kind} preempting '{resume_state.get('type')}': {resume_state.get('data')}")
+        _halt_proc(old_prio)
+
+        if can_pause and _pause_proc(proc):
+            paused_proc = proc
+        elif _alive(proc):
+            with process_lock:
+                if current_process is proc:
+                    current_process = None
+                if resume_state.get("type") == "quran":
+                    playback_generation += 1
+            _halt_proc(proc)
+
+        cmd = _vlc_base(play_and_exit=True) + list(paths)
+        azan_proc = _spawn_vlc(cmd)
+        with process_lock:
+            if priority_token != my_token:
+                superseded = True
+            else:
+                priority_process = azan_proc
+                superseded = False
+        if superseded:
+            _halt_proc(azan_proc)
+            return
+
+        azan_proc.wait()
+
+        with process_lock:
+            if priority_token != my_token:
+                give_up = True
+            else:
+                give_up = False
+                if priority_process is azan_proc:
+                    priority_process = None
+                priority_active = False
+                outer = priority_depth == 1
+                resume_paused = paused_proc is not None and current_process is paused_proc and _alive(paused_proc)
+        if give_up:
+            return
+
+        if outer:
+            _restore_saved_volume()
+
+        if paused_video and priority_token == my_token:
+            push_screen_command("resumeMedia")
+
+        if resume_paused and _resume_proc(paused_proc):
+            with process_lock:
+                if priority_token == my_token and current_process is paused_proc:
+                    current_playing_state = dict(resume_state)
+            print(f"{kind} finished. Resumed paused {resume_state.get('type')}")
+        else:
+            if paused_proc is not None:
+                _halt_proc(paused_proc)
+            with process_lock:
+                if priority_token != my_token:
+                    give_up = True
+                else:
+                    give_up = False
+                    playback_generation += 1
+                    if current_process is paused_proc:
+                        current_process = None
+                    current_playing_state = {"type": "none", "data": None}
+            if give_up:
+                return
+            print(f"{kind} finished. Restarting {resume_state.get('type')}")
+            _restart_saved(resume_state)
+
+    finally:
+        with process_lock:
+            if my_token is not None:
+                priority_depth = max(0, priority_depth - 1)
+            if my_token is not None and priority_token == my_token:
+                priority_active = False
+                if priority_process is azan_proc:
+                    priority_process = None
+            idle = priority_depth == 0
+        if idle:
+            _restore_saved_volume()
 
 
 def resolve_sound_path(sound_file: str) -> Optional[str]:
@@ -639,25 +888,35 @@ def _volume_info() -> dict:
 def get_volume():
     return _volume_info()
 
-@app.post("/api/volume")
-def set_volume(req: VolumeRequest):
-    level = max(0, min(100, req.level))
-    info = agent_try("POST", "/audio/volume", {"level": level}, timeout=6)
+def _apply_volume(level: int, muted: Optional[bool] = None) -> dict:
+    """Set the speaker level. muted=None unmutes, matching the volume slider."""
+    level = max(0, min(100, int(level)))
+    body = {"level": level}
+    if muted is not None:
+        body["muted"] = bool(muted)
+    info = agent_try("POST", "/audio/volume", body, timeout=6)
     if info and info.get("sink"):
-        return {"status": "ok", "level": info.get("level", level), "output": info.get("output")}
+        return {"status": "ok", "level": info.get("level", level), "muted": info.get("muted", False),
+                "output": info.get("output")}
+    verb = "mute" if muted else "unmute"
     for card, control in _mixer_candidates():
         try:
-            res = subprocess.run(["amixer", "-M", *card, "sset", control, f"{level}%", "unmute"],
+            res = subprocess.run(["amixer", "-M", *card, "sset", control, f"{level}%", verb],
                                  capture_output=True, text=True, timeout=3)
-            if res.returncode != 0:
+            if res.returncode != 0 and muted is None:
                 res = subprocess.run(["amixer", "-M", *card, "sset", control, f"{level}%"],
                                      capture_output=True, text=True, timeout=3)
             if res.returncode == 0:
-                return {"status": "ok", "level": level, "control": control,
+                return {"status": "ok", "level": level, "muted": bool(muted), "control": control,
                         "card": card[1] if card else "default"}
         except Exception:
             continue
     return {"status": "error", "level": level, "message": "No mixer control responded"}
+
+
+@app.post("/api/volume")
+def set_volume(req: VolumeRequest):
+    return _apply_volume(req.level)
 
 @app.post("/api/tts")
 def play_tts_endpoint(req: TTSRequest):
@@ -1809,23 +2068,41 @@ def quran_play(req: QuranPlayRequest):
     return {"status": "playing", "url": url, "reciter_id": req.reciter_id, "surah": req.surah}
 
 
-def _play_quran_continuous(reciter_id: str, surah: int):
-    """Play a surah, then advance to the next one when it ends naturally."""
+def _play_quran_continuous(reciter_id: str, surah: int, interrupt_screen: bool = True):
+    """Play a surah, then the next one. A newer sound cancels this chain."""
+    gen = None
     while True:
         url = _quran_audio_url(reciter_id, surah)
+        if not url:
+            return
         lists = _load_quran_lists()
-        reciter_name = next((r.get("name") for r in lists["reciters"] if str(r.get("id")) == reciter_id), "")
-        surah_name = next((s.get("name") for s in lists["surahs"] if int(s.get("id") or 0) == surah), "")
+        reciter_name = next((r.get("name") for r in lists["reciters"] if str(r.get("id")) == str(reciter_id)), "")
+        surah_name = next((s.get("name") for s in lists["surahs"] if int(s.get("id") or 0) == int(surah)), "")
         label = " – ".join(x.strip() for x in (surah_name, reciter_name) if x)
-        stream_url_bg(url, "quran", label, {"reciter_id": reciter_id, "surah": surah})
-        proc = current_process
-        started = time_module.time()
+        state = {
+            "type": "quran",
+            "data": url,
+            "label": label,
+            "reciter_id": str(reciter_id),
+            "surah": int(surah),
+        }
+        cmd = _vlc_base(play_and_exit=True) + [url]
+        if gen is None:
+            gen, proc = _start_owned(state, cmd, interrupt_screen=interrupt_screen)
+        else:
+            gen, proc = _start_owned(state, cmd, interrupt_screen=False, generation=gen)
         if proc is None:
             return
+        started = time_module.time()
         rc = proc.wait()
-        # Stopped/replaced by the user, or a stream that failed immediately: don't chain.
-        if rc != 0 or current_process is not proc or time_module.time() - started < 30 or surah >= 114:
-            return
+        with process_lock:
+            replaced = gen != playback_generation or current_process is not proc or priority_active
+            if current_process is proc:
+                current_process = None
+            if replaced or rc != 0 or time_module.time() - started < 30 or surah >= 114:
+                if not replaced and current_playing_state.get("type") == "quran":
+                    current_playing_state = {"type": "none", "data": None}
+                return
         surah += 1
 
 

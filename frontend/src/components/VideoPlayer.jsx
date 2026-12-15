@@ -1,9 +1,22 @@
+import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useI18n } from '../i18n';
 
 /** Fullscreen video player (local playback on this device). */
-export default function VideoPlayer({ video, onClose }) {
+export default function VideoPlayer({ video, paused = false, onClose }) {
   const { t } = useI18n();
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    if (paused) {
+      el.pause();
+      return undefined;
+    }
+    const pending = el.play();
+    if (pending && pending.catch) pending.catch(() => {});
+    return undefined;
+  }, [paused, video]);
   if (!video) return null;
   return (
     <div className="fixed inset-0 z-50 bg-black flex flex-col" data-no-drag>
@@ -19,6 +32,7 @@ export default function VideoPlayer({ video, onClose }) {
         </button>
       </div>
       <video
+        ref={ref}
         key={video.id}
         src={video.url}
         autoPlay

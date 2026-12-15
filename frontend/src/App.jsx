@@ -38,6 +38,8 @@ export default function App() {
   const [appMessage, setAppMessage] = useState('');
   const [switchingMosque, setSwitchingMosque] = useState(false);
   const [video, setVideo] = useState(null);
+  const [videoPaused, setVideoPaused] = useState(false);
+  const prevAudioType = useRef('none');
   const [alarm, setAlarm] = useState(null);
   const [asleep, setAsleep] = useState(false);
   const [timeoutOverride, setTimeoutOverride] = useState(null);
@@ -74,9 +76,15 @@ export default function App() {
       setAlarm(cmd.payload);
     } else if (IS_KIOSK && cmd.type === 'video') {
       wake();
+      setVideoPaused(false);
       setVideo(cmd.payload);
+    } else if (IS_KIOSK && cmd.type === 'pauseMedia') {
+      setVideoPaused(true);
+    } else if (IS_KIOSK && cmd.type === 'resumeMedia') {
+      setVideoPaused(false);
     } else if (IS_KIOSK && cmd.type === 'stopVideo') {
       setVideo(null);
+      setVideoPaused(false);
     } else if (IS_KIOSK && cmd.type === 'wake') {
       wake();
     }
@@ -183,14 +191,40 @@ export default function App() {
     }
   }, [volume, onVolume]);
 
+  useEffect(() => {
+    if (!IS_KIOSK) return;
+    const type = audio.type || 'none';
+    const prev = prevAudioType.current;
+    prevAudioType.current = type;
+    if (prev === type) return;
+    if (type === 'azan' || type === 'alarm') {
+      setVideoPaused(true);
+      return;
+    }
+    if (type !== 'none') {
+      setVideo(null);
+      setVideoPaused(false);
+      return;
+    }
+    if (prev === 'azan' || prev === 'alarm') setVideoPaused(false);
+  }, [audio.type]);
+
   const onPlayStation = useCallback(async (station) => {
     const isCurrent = audio.type === 'radio' && audio.data === station.url;
+    if (!isCurrent) {
+      setVideo(null);
+      setVideoPaused(false);
+    }
     await playRadio(station.url, isCurrent ? 'stop' : 'play', station.nameAr).catch(() => {});
     refreshAudioSoon();
   }, [audio, refreshAudioSoon]);
 
   const onPlaySong = useCallback(async (name) => {
     const isCurrent = audio.type === 'song' && audio.label === name;
+    if (!isCurrent) {
+      setVideo(null);
+      setVideoPaused(false);
+    }
     await playSong(name, isCurrent ? 'stop' : 'play').catch(() => {});
     refreshAudioSoon();
   }, [audio, refreshAudioSoon]);
@@ -264,7 +298,7 @@ export default function App() {
   } else if (screen === 'viewer') {
     body = <AppViewer app={activeApp} message={appMessage} onBack={() => setScreen('apps')} />;
   } else if (screen === 'quran') {
-    body = <Quran now={clock} audio={audio} onChanged={refreshAudioSoon} />;
+    body = <Quran now={clock} audio={audio} onChanged={() => { setVideo(null); setVideoPaused(false); refreshAudioSoon(); }} />;
   } else if (screen === 'listen') {
     body = (
       <Listen now={clock} audio={audio} songs={songs} onPlayStation={onPlayStation} onPlaySong={onPlaySong} />
@@ -336,7 +370,7 @@ export default function App() {
             </>
           )}
         </div>
-        <VideoPlayer video={video} onClose={() => setVideo(null)} />
+        <VideoPlayer video={video} paused={videoPaused} onClose={() => { setVideo(null); setVideoPaused(false); }} />
         {alarm && <AlarmModal alarm={alarm} onDismiss={onDismissAlarm} />}
       </OskProvider>
     </I18nProvider>

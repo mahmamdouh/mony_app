@@ -279,11 +279,13 @@ def audio_status():
     }
 
 
-def audio_set_volume(level):
+def audio_set_volume(level, muted=None):
     level = max(0, min(100, int(level)))
     route_audio()
     run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{level}%"], timeout=6, as_user=True)
-    run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"], timeout=6, as_user=True)
+    # The slider always unmutes. Azan restore passes the previous mute state.
+    mute_arg = "0" if muted is None or not muted else "1"
+    run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", mute_arg], timeout=6, as_user=True)
     return audio_status()
 
 
@@ -348,7 +350,7 @@ ROUTES = {
     ("POST", "/bt/disconnect"): lambda b: {"devices": bt_disconnect(b.get("mac"))},
     ("POST", "/bt/remove"): lambda b: {"devices": bt_remove(b.get("mac"))},
     ("GET", "/audio"): lambda b: audio_status(),
-    ("POST", "/audio/volume"): lambda b: audio_set_volume(b.get("level", 50)),
+    ("POST", "/audio/volume"): lambda b: audio_set_volume(b.get("level", 50), b.get("muted")),
     ("GET", "/display"): lambda b: display_status(),
     ("POST", "/display"): lambda b: display_set(b.get("brightness"), b.get("on")),
     ("GET", "/health"): lambda b: {"ok": True},
