@@ -2096,13 +2096,14 @@ def quran_set_repeat(req: QuranRepeatRequest):
 
 
 def _play_quran_continuous(reciter_id: str, surah: int, interrupt_screen: bool = True, repeat: bool = False):
-    """Play a surah. Repeat keeps that surah; otherwise continue to the next one."""
-    global quran_repeat
+    """Play a surah. Repeat keeps that surah; otherwise continue through the following ones."""
+    global quran_repeat, current_process, current_playing_state
     quran_repeat = bool(repeat)
     gen = None
     while True:
         url = _quran_audio_url(reciter_id, surah)
         if not url:
+            print(f"Quran chain stopped: no audio for surah {surah}")
             return
         lists = _load_quran_lists()
         reciter_name = next((r.get("name") for r in lists["reciters"] if str(r.get("id")) == str(reciter_id)), "")
@@ -2123,20 +2124,30 @@ def _play_quran_continuous(reciter_id: str, surah: int, interrupt_screen: bool =
         else:
             gen, proc = _start_owned(state, cmd, interrupt_screen=False, generation=gen)
         if proc is None:
+            print(f"Quran chain stopped: surah {surah} was replaced before it started")
             return
         started = time_module.time()
         rc = proc.wait()
+        played = time_module.time() - started
         with process_lock:
-            replaced = gen != playback_generation or current_process is not proc or priority_active
+            # current_process / current_playing_state must stay global. Assigning
+            # them without `global` made this thread crash at the end of every surah.
+            replaced = gen != playback_generation or current_process is not proc
             if current_process is proc:
                 current_process = None
-            # A clip that dies in a few seconds failed to start. A finished short surah still continues.
-            failed = rc != 0 or time_module.time() - started < 8
+            # A few seconds plus an error means the file never started. A finished
+            # surah continues even when cvlc's exit code is non-zero.
+            failed = played < 5 and rc != 0
             keep_looping = bool(quran_repeat)
-            if replaced or failed or (not keep_looping and surah >= 114):
-                if not replaced and current_playing_state.get("type") == "quran":
-                    current_playing_state = {"type": "none", "data": None}
-                return
+            done = replaced or failed or (not keep_looping and surah >= 114)
+            if done and not replaced and current_playing_state.get("type") == "quran":
+                current_playing_state = {"type": "none", "data": None}
+        print(
+            f"Quran surah {surah} ended rc={rc} played={played:.1f}s "
+            f"repeat={keep_looping} replaced={replaced} failed={failed}"
+        )
+        if done:
+            return
         if not keep_looping:
             surah += 1
 
