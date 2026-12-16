@@ -226,6 +226,8 @@ priority_depth = 0
 priority_active = False
 # Original volume while Azan has raised a quiet speaker. Restored by the last priority sound.
 azan_volume_saved: Optional[dict] = None
+# When true, the current surah restarts instead of advancing to the next one.
+quran_repeat = False
 
 # Tracks what is currently playing so Azan can resume it afterwards
 # { "type": "none" | "radio" | "song" | "azan" | "quran",  "data": url_or_path }
@@ -526,7 +528,7 @@ def _restart_saved(prev: dict):
         threading.Thread(
             target=_play_quran_continuous,
             args=(str(prev["reciter_id"]), int(prev["surah"])),
-            kwargs={"interrupt_screen": False},
+            kwargs={"interrupt_screen": False, "repeat": bool(prev.get("repeat"))},
             daemon=True,
         ).start()
         return
@@ -2016,6 +2018,11 @@ class QuranPlayRequest(BaseModel):
     reciter_id: str
     surah: int
     action: str = "play"
+    repeat: bool = False
+
+
+class QuranRepeatRequest(BaseModel):
+    repeat: bool
 
 
 @app.get("/api/quran/reciters")
@@ -2060,18 +2067,38 @@ def quran_audio(reciter_id: str, surah: int):
 
 @app.post("/api/quran/play")
 def quran_play(req: QuranPlayRequest):
+    global quran_repeat
     if req.action in ("pause", "stop"):
         kill_current()
         return {"status": "stopped"}
     url = _quran_audio_url(req.reciter_id, req.surah)
     if not url:
         raise HTTPException(status_code=404, detail="Audio not found")
-    threading.Thread(target=_play_quran_continuous, args=(str(req.reciter_id), int(req.surah)), daemon=True).start()
-    return {"status": "playing", "url": url, "reciter_id": req.reciter_id, "surah": req.surah}
+    quran_repeat = bool(req.repeat)
+    threading.Thread(
+        target=_play_quran_continuous,
+        args=(str(req.reciter_id), int(req.surah)),
+        kwargs={"repeat": quran_repeat},
+        daemon=True,
+    ).start()
+    return {"status": "playing", "url": url, "reciter_id": req.reciter_id, "surah": req.surah, "repeat": quran_repeat}
 
 
-def _play_quran_continuous(reciter_id: str, surah: int, interrupt_screen: bool = True):
-    """Play a surah, then the next one. A newer sound cancels this chain."""
+@app.post("/api/quran/repeat")
+def quran_set_repeat(req: QuranRepeatRequest):
+    """Apply repeat to the surah already playing, without starting it over."""
+    global quran_repeat, current_playing_state
+    with process_lock:
+        quran_repeat = bool(req.repeat)
+        if current_playing_state.get("type") == "quran":
+            current_playing_state = {**current_playing_state, "repeat": quran_repeat}
+    return {"repeat": quran_repeat}
+
+
+def _play_quran_continuous(reciter_id: str, surah: int, interrupt_screen: bool = True, repeat: bool = False):
+    """Play a surah. Repeat keeps that surah; otherwise continue to the next one."""
+    global quran_repeat
+    quran_repeat = bool(repeat)
     gen = None
     while True:
         url = _quran_audio_url(reciter_id, surah)
@@ -2081,12 +2108,14 @@ def _play_quran_continuous(reciter_id: str, surah: int, interrupt_screen: bool =
         reciter_name = next((r.get("name") for r in lists["reciters"] if str(r.get("id")) == str(reciter_id)), "")
         surah_name = next((s.get("name") for s in lists["surahs"] if int(s.get("id") or 0) == int(surah)), "")
         label = " – ".join(x.strip() for x in (surah_name, reciter_name) if x)
+        looping = bool(quran_repeat)
         state = {
             "type": "quran",
             "data": url,
             "label": label,
             "reciter_id": str(reciter_id),
             "surah": int(surah),
+            "repeat": looping,
         }
         cmd = _vlc_base(play_and_exit=True) + [url]
         if gen is None:
@@ -2101,11 +2130,15 @@ def _play_quran_continuous(reciter_id: str, surah: int, interrupt_screen: bool =
             replaced = gen != playback_generation or current_process is not proc or priority_active
             if current_process is proc:
                 current_process = None
-            if replaced or rc != 0 or time_module.time() - started < 30 or surah >= 114:
+            # A clip that dies in a few seconds failed to start. A finished short surah still continues.
+            failed = rc != 0 or time_module.time() - started < 8
+            keep_looping = bool(quran_repeat)
+            if replaced or failed or (not keep_looping and surah >= 114):
                 if not replaced and current_playing_state.get("type") == "quran":
                     current_playing_state = {"type": "none", "data": None}
                 return
-        surah += 1
+        if not keep_looping:
+            surah += 1
 
 
 def _launch_local(app_id: str) -> dict:

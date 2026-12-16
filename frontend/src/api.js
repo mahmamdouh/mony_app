@@ -15,6 +15,7 @@ export const launchApp = (id) => api.post(`/api/launch/${id}`);
 export const getReciters = (lang = 'ar') => api.get('/api/quran/reciters', { params: { lang } }).then((r) => r.data);
 export const getSurahs = (lang = 'ar') => api.get('/api/quran/surahs', { params: { lang } }).then((r) => r.data);
 export const playQuran = (payload) => api.post('/api/quran/play', payload);
+export const setQuranRepeat = (repeat) => api.post('/api/quran/repeat', { repeat }).then((r) => r.data);
 export const saveHubSettings = (body) => api.post('/api/hub/settings', body).then((r) => r.data);
 export const selectMosque = (id) => api.post('/api/mosques/select', { id }).then((r) => r.data);
 export const syncPrayers = () => api.post('/api/prayers/sync').then((r) => r.data);

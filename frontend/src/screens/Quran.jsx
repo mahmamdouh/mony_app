@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Pause, Play, Search, SkipBack, SkipForward } from 'lucide-react';
+import { Pause, Play, Repeat, Search, SkipBack, SkipForward } from 'lucide-react';
 import { useI18n } from '../i18n';
 import useDragScroll from '../hooks/useDragScroll';
 import Header from '../components/Header';
-import { getReciters, getSurahs, playQuran, stopAudio } from '../api';
+import { getReciters, getSurahs, playQuran, setQuranRepeat, stopAudio } from '../api';
 
 const RECITER_KEY = 'elmohtady_quran_reciter';
 const SURAH_KEY = 'elmohtady_quran_surah';
+const REPEAT_KEY = 'elmohtady_quran_repeat';
 const DEFAULT_RECITER_MATCH = /العفاسي|Alafasi|Afasy/i;
 
 export default function Quran({ now, audio, onBack, onChanged }) {
@@ -16,6 +17,7 @@ export default function Quran({ now, audio, onBack, onChanged }) {
   const [reciterId, setReciterId] = useState(() => localStorage.getItem(RECITER_KEY) || '');
   const [surah, setSurah] = useState(() => Number(localStorage.getItem(SURAH_KEY)) || 1);
   const [query, setQuery] = useState('');
+  const [repeat, setRepeat] = useState(() => localStorage.getItem(REPEAT_KEY) === '1');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const recitersRef = useRef(null);
@@ -57,6 +59,7 @@ export default function Quran({ now, audio, onBack, onChanged }) {
     surahsRef.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'center' });
   }, [reciters.length, surahs.length]);
 
+  useEffect(() => { localStorage.setItem(REPEAT_KEY, repeat ? '1' : '0'); }, [repeat]);
   useEffect(() => { if (reciterId) localStorage.setItem(RECITER_KEY, reciterId); }, [reciterId]);
   useEffect(() => { localStorage.setItem(SURAH_KEY, String(surah)); }, [surah]);
 
@@ -75,7 +78,7 @@ export default function Quran({ now, audio, onBack, onChanged }) {
     setReciterId(String(rid));
     setSurah(n);
     try {
-      await playQuran({ reciter_id: String(rid), surah: n, action: 'play' });
+      await playQuran({ reciter_id: String(rid), surah: n, action: 'play', repeat });
       setError('');
     } catch {
       setError(t('quranPlayError'));
@@ -92,6 +95,15 @@ export default function Quran({ now, audio, onBack, onChanged }) {
     }
   };
 
+  const setRepeatMode = async () => {
+    const next = !repeat;
+    setRepeat(next);
+    if (playing) {
+      await setQuranRepeat(next).catch(() => {});
+      onChanged();
+    }
+  };
+
   const step = (d) => play(reciterId, ((surah - 1 + d + 114) % 114) + 1);
   const PrevIcon = dir === 'rtl' ? SkipForward : SkipBack;
   const NextIcon = dir === 'rtl' ? SkipBack : SkipForward;
@@ -100,11 +112,22 @@ export default function Quran({ now, audio, onBack, onChanged }) {
     <>
       <Header now={now} title={t('quran')} onBack={onBack} />
       <div className="flex-1 min-h-0 px-3 pb-3 flex flex-col gap-2">
-        <section className="card px-3 py-2 flex items-center gap-3">
+        <section className="card px-3 py-2 flex items-center gap-2 flex-wrap">
           <div className="min-w-0 flex-1">
             <p className="text-lg font-black truncate font-quran">{surahName || '…'}</p>
             <p className="text-xs text-white/65 truncate">{reciterName}</p>
           </div>
+          <button
+            type="button"
+            onClick={setRepeatMode}
+            aria-pressed={repeat}
+            className={`touch-btn rounded-2xl px-3 font-black flex items-center gap-1.5 active:scale-95 transition ${
+              repeat ? 'bg-family-teal text-white' : 'bg-white/10 text-white/80'
+            }`}
+          >
+            <Repeat className="w-5 h-5" />
+            {t('repeatSurah')}
+          </button>
           <button type="button" onClick={() => step(-1)} aria-label={t('prevSurah')} className="touch-btn rounded-2xl bg-white/10 flex items-center justify-center active:scale-95 transition">
             <PrevIcon className="w-5 h-5" />
           </button>
