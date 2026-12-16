@@ -394,7 +394,7 @@ def launch_native(app_id):
         raise AgentError(f"{cmd[0]} is not installed")
     log = open("/tmp/elmohtady-launch.log", "ab")
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [binary, *cmd[1:]],
             env=env,
             user=pw.pw_uid,
@@ -406,6 +406,7 @@ def launch_native(app_id):
         )
     finally:
         log.close()
+    threading.Thread(target=proc.wait, daemon=True).start()
     return {"status": "ok", "app": app_id}
 
 
