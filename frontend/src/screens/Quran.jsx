@@ -3,6 +3,7 @@ import { Pause, Play, Repeat, Search, SkipBack, SkipForward } from 'lucide-react
 import { useI18n } from '../i18n';
 import useDragScroll from '../hooks/useDragScroll';
 import Header from '../components/Header';
+import { TextField } from '../components/Osk';
 import { getReciters, getSurahs, playQuran, setQuranRepeat, stopAudio } from '../api';
 
 const RECITER_KEY = 'elmohtady_quran_reciter';
@@ -148,12 +149,13 @@ export default function Quran({ now, audio, onBack, onChanged }) {
             <div className="flex items-center gap-2 px-1 pb-2">
               <h2 className="text-sm font-black shrink-0">{t('reciter')}</h2>
               <label className="flex-1 flex items-center gap-1.5 rounded-xl bg-black/25 px-2 h-9">
-                <Search className="w-4 h-4 text-white/50" />
-                <input
+                <Search className="w-4 h-4 text-white/50 shrink-0" />
+                <TextField
+                  plain
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={setQuery}
                   placeholder={t('searchReciter')}
-                  className="flex-1 min-w-0 bg-transparent text-sm outline-none placeholder:text-white/40"
+                  label={t('searchReciter')}
                 />
               </label>
             </div>

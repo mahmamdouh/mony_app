@@ -3,25 +3,35 @@ import { ArrowBigUp, Check, Delete, Eye, EyeOff, Space } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { IS_KIOSK } from '../constants';
 
+const NUMBERS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+const NUM_SHIFT = { 1: '!', 2: '@', 3: '#', 4: '$', 5: '%', 6: '^', 7: '&', 8: '*', 9: '(', 0: ')' };
+
+/** Same rows as a normal keyboard: numbers, then QWERTY or the standard Arabic layout. */
 const LAYOUTS = {
-  ar: [
-    ['ض', 'ص', 'ث', 'ق', 'ف', 'غ', 'ع', 'ه', 'خ', 'ح', 'ج'],
-    ['ش', 'س', 'ي', 'ب', 'ل', 'ا', 'ت', 'ن', 'م', 'ك', 'ط'],
-    ['ئ', 'ء', 'ؤ', 'ر', 'ى', 'ة', 'و', 'ز', 'ظ', 'د', 'ذ'],
-    ['أ', 'إ', 'آ', '،', '؟', '.'],
-  ],
   en: [
+    NUMBERS,
     ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
     ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'],
     ['z', 'x', 'c', 'v', 'b', 'n', 'm'],
-    [',', '.', '-', '_', '@', '?'],
   ],
-  num: [
-    ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
-    ['!', '@', '#', '$', '%', '&', '*', '(', ')', '/'],
-    ['-', '_', '+', '=', ':', ';', "'", '"', ',', '.'],
-    ['?', '<', '>', '[', ']', '{', '}', '\\', '|', '~'],
+  ar: [
+    NUMBERS,
+    ['ض', 'ص', 'ث', 'ق', 'ف', 'غ', 'ع', 'ه', 'خ', 'ح', 'ج', 'د'],
+    ['ش', 'س', 'ي', 'ب', 'ل', 'ا', 'ت', 'ن', 'م', 'ك', 'ط'],
+    ['ئ', 'ء', 'ؤ', 'ر', 'ى', 'ة', 'و', 'ز', 'ظ'],
   ],
+};
+
+const AR_SHIFT = {
+  ...NUM_SHIFT,
+  ا: 'أ',
+  أ: 'إ',
+  إ: 'آ',
+  و: 'ؤ',
+  ي: 'ئ',
+  ى: 'ئ',
+  ه: 'ة',
+  د: 'ذ',
 };
 
 const OskContext = createContext(null);
@@ -49,7 +59,7 @@ function Key({ children, onPress, className = '', repeat = false, label }) {
       onPointerUp={stop}
       onPointerLeave={stop}
       onPointerCancel={stop}
-      className={`h-11 rounded-xl bg-white/[0.12] ring-1 ring-white/10 text-lg font-bold flex items-center justify-center active:bg-family-gold active:text-family-ink transition-colors ${className}`}
+      className={`h-12 min-w-0 rounded-xl bg-white/[0.14] ring-1 ring-white/15 text-xl font-bold flex items-center justify-center active:bg-family-gold active:text-family-ink transition-colors select-none ${className}`}
     >
       {children}
     </button>
@@ -70,8 +80,13 @@ function Keyboard({ target, onClose }) {
     target.onChange(next);
   }, [target]);
 
+  const glyph = (ch) => {
+    if (!shift) return ch;
+    if (layout === 'en') return NUM_SHIFT[ch] || ch.toUpperCase();
+    return AR_SHIFT[ch] || ch;
+  };
   const type = (ch) => {
-    update(textRef.current + (shift ? ch.toUpperCase() : ch));
+    update(textRef.current + glyph(ch));
     if (shift) setShift(false);
   };
   const backspace = () => update(Array.from(textRef.current).slice(0, -1).join(''));
@@ -85,8 +100,8 @@ function Keyboard({ target, onClose }) {
   const preview = masked ? '•'.repeat(Array.from(text).length) : text;
 
   return (
-    <div className="fixed inset-0 z-[60] flex flex-col justify-end bg-black/40" onPointerDown={(e) => { if (e.target === e.currentTarget) done(); }}>
-      <div className="dock p-2 flex flex-col gap-1.5" dir="ltr" data-no-drag>
+    <div className="fixed inset-x-0 bottom-0 z-[60]" data-no-drag>
+      <div className="dock p-2 pb-3 flex flex-col gap-1.5 shadow-[0_-12px_40px_rgba(0,0,0,0.45)]" dir="ltr">
         <div className="flex items-center gap-2">
           <div className="flex-1 min-w-0 h-11 rounded-xl bg-black/35 ring-1 ring-family-gold/40 px-3 flex items-center gap-2">
             <span className="text-xs text-white/55 shrink-0">{target.label}</span>
@@ -105,37 +120,36 @@ function Keyboard({ target, onClose }) {
         </div>
 
         {rows.map((row, i) => (
-          <div key={i} className="flex gap-1 justify-center" dir={layout === 'ar' ? 'rtl' : 'ltr'}>
-            {i === 2 && layout === 'en' && (
-              <Key className={`w-14 ${shift ? 'bg-family-gold text-family-ink' : ''}`} label="shift" onPress={() => setShift((s) => !s)}>
-                <ArrowBigUp className="w-5 h-5" />
+          <div key={i} className="flex gap-1 justify-center" dir={i === 0 || layout === 'en' ? 'ltr' : 'rtl'}>
+            {i === 3 && (
+              <Key className={`w-14 shrink-0 ${shift ? 'bg-family-gold text-family-ink' : ''}`} label="shift" onPress={() => setShift((s) => !s)}>
+                <ArrowBigUp className="w-6 h-6" />
               </Key>
             )}
             {row.map((ch) => (
-              <Key key={ch} className="flex-1 max-w-[64px]" onPress={() => type(ch)}>
-                {shift && layout === 'en' ? ch.toUpperCase() : ch}
+              <Key key={ch} className="flex-1" onPress={() => type(ch)}>
+                {glyph(ch)}
               </Key>
             ))}
-            {i === 2 && (
-              <Key className="w-16" label="backspace" repeat onPress={backspace}>
-                <Delete className="w-5 h-5" />
+            {i === 3 && (
+              <Key className="w-16 shrink-0" label="backspace" repeat onPress={backspace}>
+                <Delete className="w-6 h-6" />
               </Key>
             )}
           </div>
         ))}
 
         <div className="flex gap-1">
-          <Key className="w-16 text-base" onPress={() => setLayout(layout === 'num' ? lang : 'num')}>
-            {layout === 'num' ? (lang === 'ar' ? 'أبج' : 'abc') : '123'}
-          </Key>
-          <Key className="w-16 text-base" onPress={() => setLayout(layout === 'ar' ? 'en' : 'ar')}>
+          <Key className="w-16 shrink-0 text-base" onPress={() => { setLayout(layout === 'ar' ? 'en' : 'ar'); setShift(false); }}>
             {layout === 'ar' ? 'EN' : 'ع'}
           </Key>
+          <Key className="w-12 shrink-0" onPress={() => type(',')}>,</Key>
           <Key className="flex-1" label={t('space')} onPress={() => update(`${textRef.current} `)}>
             <Space className="w-6 h-6" />
           </Key>
-          <Key className="w-16" label="backspace" repeat onPress={backspace}>
-            <Delete className="w-5 h-5" />
+          <Key className="w-12 shrink-0" onPress={() => type('.')}>.</Key>
+          <Key className="w-14 shrink-0" label="backspace" repeat onPress={backspace}>
+            <Delete className="w-6 h-6" />
           </Key>
         </div>
       </div>
@@ -155,7 +169,7 @@ export function OskProvider({ children }) {
 }
 
 /** Text input: native on phones, opens the on-screen keyboard on the kiosk touchscreen. */
-export function TextField({ value, onChange, type = 'text', label, placeholder, className = '', onDone, multiline = false }) {
+export function TextField({ value, onChange, type = 'text', label, placeholder, className = '', onDone, multiline = false, plain = false }) {
   const open = useContext(OskContext);
   const [reveal, setReveal] = useState(false);
   const kiosk = IS_KIOSK && open;
@@ -167,7 +181,9 @@ export function TextField({ value, onChange, type = 'text', label, placeholder, 
     onChange: (e) => onChange(e.target.value),
     onClick: kiosk ? () => open({ value, onChange, type, label: label || placeholder, onDone }) : undefined,
     onKeyDown: !multiline && onDone ? (e) => { if (e.key === 'Enter') onDone(value); } : undefined,
-    className: `w-full min-h-[46px] rounded-2xl bg-black/30 ring-1 ring-white/15 focus:ring-family-gold/70 outline-none px-3 py-2 text-base font-semibold placeholder:text-white/35 ${className}`,
+    className: plain
+      ? `w-full min-h-9 bg-transparent outline-none text-sm font-semibold placeholder:text-white/40 ${className}`
+      : `w-full min-h-[46px] rounded-2xl bg-black/30 ring-1 ring-white/15 focus:ring-family-gold/70 outline-none px-3 py-2 text-base font-semibold placeholder:text-white/35 ${className}`,
   };
   if (multiline) return <textarea rows={2} {...shared} />;
   if (type !== 'password') return <input type="text" {...shared} />;
