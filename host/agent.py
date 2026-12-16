@@ -362,12 +362,16 @@ def _gui_env():
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
         "XDG_SESSION_TYPE": "wayland",
     }
-    if os.path.exists(os.path.join(runtime, "wayland-0")):
-        env["WAYLAND_DISPLAY"] = "wayland-0"
-        env["QT_QPA_PLATFORM"] = "wayland"
+    # GCompris on this Pi is Qt with the xcb plugin only, shown by labwc's Xwayland.
     if os.path.exists("/tmp/.X11-unix/X0"):
         env["DISPLAY"] = ":0"
-        env.setdefault("QT_QPA_PLATFORM", "xcb")
+        env["QT_QPA_PLATFORM"] = "xcb"
+        auth = os.path.join(pw.pw_dir, ".Xauthority")
+        if os.path.exists(auth):
+            env["XAUTHORITY"] = auth
+    elif os.path.exists(os.path.join(runtime, "wayland-0")):
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+        env["QT_QPA_PLATFORM"] = "wayland"
     return pw, env
 
 
