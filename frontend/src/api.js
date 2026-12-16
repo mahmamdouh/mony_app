@@ -47,6 +47,16 @@ export const deleteVideo = (id) => api.delete(`/api/videos/${id}`).then((r) => r
 export const addVideoCategory = (name) => api.post('/api/videos/categories', { name }).then((r) => r.data);
 export const deleteVideoCategory = (name) => api.delete(`/api/videos/categories/${encodeURIComponent(name)}`).then((r) => r.data);
 
+export const getPhotos = () => api.get('/api/photos').then((r) => r.data);
+export const uploadPhoto = (file, { title, category }, onProgress) => api.post('/api/photos/upload', file, {
+  params: { filename: file.name, title, category },
+  headers: { 'Content-Type': 'application/octet-stream' },
+  timeout: 0,
+  onUploadProgress: (e) => onProgress?.(e.total ? e.loaded / e.total : 0),
+}).then((r) => r.data);
+export const updatePhoto = (id, body) => api.patch(`/api/photos/${id}`, body).then((r) => r.data);
+export const deletePhoto = (id) => api.delete(`/api/photos/${id}`).then((r) => r.data);
+
 // Calendar
 export const getEvents = (start, end) => api.get('/api/events', { params: { start, end } }).then((r) => r.data);
 export const addEvent = (body) => api.post('/api/events', body).then((r) => r.data);

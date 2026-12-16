@@ -10,9 +10,9 @@ import { Notice, Sheet, SmallButton } from '../components/SettingsParts';
 import { IS_KIOSK } from '../constants';
 import { deleteVideo, errorText, getVideos, showOnScreen, updateVideo, uploadVideo } from '../api';
 
-const UNCATEGORIZED = '__none__';
+export const UNCATEGORIZED = '__none__';
 
-function Chip({ active, onClick, children }) {
+export function Chip({ active, onClick, children }) {
   return (
     <button
       type="button"
@@ -26,7 +26,7 @@ function Chip({ active, onClick, children }) {
   );
 }
 
-function CategoryPicker({ categories, value, onChange }) {
+export function CategoryPicker({ categories, value, onChange }) {
   const { t } = useI18n();
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState('');

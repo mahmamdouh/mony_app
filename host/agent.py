@@ -338,6 +338,73 @@ def display_set(brightness=None, on=None):
     return display_status()
 
 
+# ── Native apps on the kiosk display ────────────────────────────────────────
+NATIVE_APPS = {
+    "gcompris": ["gcompris-qt", "-f"],
+    "tuxpaint": ["tuxpaint", "--fullscreen=yes"],
+    "tuxmath": ["tuxmath", "-f"],
+    "tuxtyping": ["tuxtype", "-f"],
+}
+
+
+def _gui_env():
+    """Environment of the logged-in kiosk session (labwc / Xwayland)."""
+    pw = pwd.getpwnam(KIOSK_USER)
+    runtime = f"/run/user/{pw.pw_uid}"
+    env = {
+        "HOME": pw.pw_dir,
+        "USER": KIOSK_USER,
+        "LOGNAME": KIOSK_USER,
+        "SHELL": "/bin/bash",
+        "LANG": "en_GB.UTF-8",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/games:/usr/games",
+        "XDG_RUNTIME_DIR": runtime,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+        "XDG_SESSION_TYPE": "wayland",
+    }
+    if os.path.exists(os.path.join(runtime, "wayland-0")):
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+        env["QT_QPA_PLATFORM"] = "wayland"
+    if os.path.exists("/tmp/.X11-unix/X0"):
+        env["DISPLAY"] = ":0"
+        env.setdefault("QT_QPA_PLATFORM", "xcb")
+    return pw, env
+
+
+def _resolve_bin(name, path_env):
+    for directory in path_env.split(":"):
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def launch_native(app_id):
+    """Start a host program on the touchscreen. The hub container cannot see the display."""
+    cmd = NATIVE_APPS.get(app_id)
+    if not cmd:
+        raise AgentError("unknown app")
+    pw, env = _gui_env()
+    binary = _resolve_bin(cmd[0], env["PATH"])
+    if not binary:
+        raise AgentError(f"{cmd[0]} is not installed")
+    log = open("/tmp/elmohtady-launch.log", "ab")
+    try:
+        subprocess.Popen(
+            [binary, *cmd[1:]],
+            env=env,
+            user=pw.pw_uid,
+            group=pw.pw_gid,
+            extra_groups=os.getgrouplist(KIOSK_USER, pw.pw_gid),
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+    finally:
+        log.close()
+    return {"status": "ok", "app": app_id}
+
+
 # ── HTTP over unix socket ────────────────────────────────────────────────────
 ROUTES = {
     ("GET", "/wifi/status"): lambda b: wifi_status(),
@@ -353,6 +420,7 @@ ROUTES = {
     ("POST", "/audio/volume"): lambda b: audio_set_volume(b.get("level", 50), b.get("muted")),
     ("GET", "/display"): lambda b: display_status(),
     ("POST", "/display"): lambda b: display_set(b.get("brightness"), b.get("on")),
+    ("POST", "/launch"): lambda b: launch_native((b or {}).get("app") or ""),
     ("GET", "/health"): lambda b: {"ok": True},
 }
 

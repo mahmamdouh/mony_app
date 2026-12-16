@@ -7,6 +7,8 @@ import Quran from './screens/Quran';
 import Settings from './screens/Settings';
 import Listen from './screens/Listen';
 import Videos from './screens/Videos';
+import Photos from './screens/Photos';
+import PhotoViewer from './components/PhotoViewer';
 import Calendar from './screens/Calendar';
 import VolumeDock from './components/VolumeDock';
 import NavBar from './components/NavBar';
@@ -16,7 +18,7 @@ import { OskProvider } from './components/Osk';
 import { IS_KIOSK, KIDS_APPS, LANG_KEY, RADIO_STATIONS } from './constants';
 import { dateKey } from './dates';
 import {
-  getApps, getAudioStatus, getNow, getSongs, launchApp, playRadio, playSong, saveHubSettings,
+  getApps, getAudioStatus, getNow, getPhotos, getSongs, launchApp, playRadio, playSong, saveHubSettings,
   selectMosque, setDisplay, setVolume as postVolume, stopAudio,
 } from './api';
 
@@ -39,6 +41,7 @@ export default function App() {
   const [switchingMosque, setSwitchingMosque] = useState(false);
   const [video, setVideo] = useState(null);
   const [videoPaused, setVideoPaused] = useState(false);
+  const [gallery, setGallery] = useState(null);
   const prevAudioType = useRef('none');
   const [alarm, setAlarm] = useState(null);
   const [asleep, setAsleep] = useState(false);
@@ -85,6 +88,19 @@ export default function App() {
     } else if (IS_KIOSK && cmd.type === 'stopVideo') {
       setVideo(null);
       setVideoPaused(false);
+    } else if (IS_KIOSK && cmd.type === 'photos') {
+      wake();
+      const ids = cmd.payload?.ids;
+      getPhotos().then((res) => {
+        const all = res.photos || [];
+        const list = Array.isArray(ids) && ids.length
+          ? ids.map((id) => all.find((p) => p.id === id)).filter(Boolean)
+          : all;
+        const index = Math.max(0, list.findIndex((p) => p.id === cmd.payload?.id));
+        if (list.length) setGallery({ photos: list, index });
+      }).catch(() => {});
+    } else if (IS_KIOSK && cmd.type === 'stopPhotos') {
+      setGallery(null);
     } else if (IS_KIOSK && cmd.type === 'wake') {
       wake();
     }
@@ -148,7 +164,7 @@ export default function App() {
 
   const savedTimeout = Number(data?.settings?.screenTimeout ?? 5);
   const screenTimeout = timeoutOverride ?? savedTimeout;
-  const busyScreen = !!video || !!alarm || audio.type === 'azan' || audio.type === 'alarm';
+  const busyScreen = !!video || !!gallery || !!alarm || audio.type === 'azan' || audio.type === 'alarm';
 
   useEffect(() => {
     if (!IS_KIOSK) return undefined;
@@ -320,6 +336,14 @@ export default function App() {
     );
   } else if (screen === 'videos') {
     body = <Videos now={clock} onPlay={onPlayVideo} publicUrl={data?.settings?.publicUrl || window.location.origin} />;
+  } else if (screen === 'photos') {
+    body = (
+      <Photos
+        now={clock}
+        publicUrl={data?.settings?.publicUrl || window.location.origin}
+        onPlay={(list, index) => setGallery({ photos: list, index })}
+      />
+    );
   } else if (screen === 'calendar') {
     body = <Calendar key={calendarDay} now={clock} initialDay={calendarDay} onChanged={refreshNow} />;
   } else {
@@ -371,6 +395,13 @@ export default function App() {
           )}
         </div>
         <VideoPlayer video={video} paused={videoPaused} onClose={() => { setVideo(null); setVideoPaused(false); }} />
+        {gallery && (
+          <PhotoViewer
+            photos={gallery.photos}
+            startIndex={gallery.index || 0}
+            onClose={() => setGallery(null)}
+          />
+        )}
         {alarm && <AlarmModal alarm={alarm} onDismiss={onDismissAlarm} />}
       </OskProvider>
     </I18nProvider>

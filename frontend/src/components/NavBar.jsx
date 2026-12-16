@@ -1,4 +1,4 @@
-import { BookOpen, CalendarDays, Clapperboard, Headphones, House, LayoutGrid, Settings } from 'lucide-react';
+import { BookOpen, CalendarDays, Clapperboard, Headphones, House, Images, LayoutGrid, Settings } from 'lucide-react';
 import { useI18n } from '../i18n';
 
 const ITEMS = [
@@ -7,6 +7,7 @@ const ITEMS = [
   { id: 'listen', icon: Headphones, label: 'listen' },
   { id: 'quran', icon: BookOpen, label: 'quranShort' },
   { id: 'videos', icon: Clapperboard, label: 'videos' },
+  { id: 'photos', icon: Images, label: 'photos' },
   { id: 'apps', icon: LayoutGrid, label: 'apps' },
   { id: 'settings', icon: Settings, label: 'settings' },
 ];

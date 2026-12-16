@@ -185,6 +185,15 @@ def init_db():
             created_at TEXT
         )""",
         "CREATE TABLE IF NOT EXISTS video_categories (name TEXT PRIMARY KEY)",
+        """CREATE TABLE IF NOT EXISTS photos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            category TEXT DEFAULT '',
+            filename TEXT NOT NULL,
+            size INTEGER DEFAULT 0,
+            created_at TEXT
+        )""",
+        "CREATE TABLE IF NOT EXISTS photo_categories (name TEXT PRIMARY KEY)",
     ]
     for sql in migrations:
         try:
@@ -841,14 +850,7 @@ def get_download_status():
 
 @app.post("/api/launch_gcompris")
 def launch_gcompris():
-    try:
-        env = os.environ.copy()
-        env["WAYLAND_DISPLAY"] = "wayland-0"
-        env["XDG_RUNTIME_DIR"] = "/run/user/1000"
-        subprocess.Popen(["gcompris-qt"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return {"status": "ok"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    return launch_kids_app("gcompris")
 
 # ── Volume ────────────────────────────────────────────────────────────────────
 def _mixer_candidates():
@@ -2106,21 +2108,34 @@ def _play_quran_continuous(reciter_id: str, surah: int, interrupt_screen: bool =
         surah += 1
 
 
-@app.post("/api/launch/{app_id}")
-def launch_kids_app(app_id: str):
-    spec = NATIVE_LAUNCH.get(app_id)
-    if not spec:
-        raise HTTPException(status_code=404, detail="Unknown native app")
-    cmd = spec[0]
+def _launch_local(app_id: str) -> dict:
+    """Dev fallback when the host agent is not running."""
+    cmd = NATIVE_LAUNCH[app_id][0]
     try:
         env = os.environ.copy()
-        env.setdefault("DISPLAY", ":0")
+        env.setdefault("DISPLAY", os.environ.get("DISPLAY", ":0"))
         subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return {"status": "ok", "app": app_id}
     except FileNotFoundError:
         return {"status": "not_installed", "app": app_id, "message": f"{cmd[0]} is not installed on the host"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
+
+@app.post("/api/launch/{app_id}")
+def launch_kids_app(app_id: str):
+    if app_id not in NATIVE_LAUNCH:
+        raise HTTPException(status_code=404, detail="Unknown native app")
+    # The hub runs in Docker, so the program has to start on the Pi desktop via the host agent.
+    try:
+        return agent_call("POST", "/launch", {"app": app_id}, timeout=15)
+    except HTTPException as e:
+        detail = str(e.detail)
+        if "not installed" in detail.lower():
+            return {"status": "not_installed", "app": app_id, "message": detail}
+        if e.status_code == 503:
+            return _launch_local(app_id)
+        return {"status": "error", "message": detail}
 
 
 # ── Host agent (Wi-Fi, Bluetooth, audio routing, backlight) ──────────────
@@ -2263,6 +2278,8 @@ def push_screen_command(kind: str, payload: Optional[dict] = None):
 class ScreenCommandRequest(BaseModel):
     type: str
     videoId: Optional[int] = None
+    photoId: Optional[int] = None
+    ids: Optional[list] = None
 
 
 @app.post("/api/screen/show")
@@ -2273,7 +2290,15 @@ def screen_show(req: ScreenCommandRequest):
             raise HTTPException(status_code=404, detail="Video not found")
         kill_current()
         push_screen_command("video", video)
-    elif req.type in ("stopVideo", "wake"):
+    elif req.type == "photos":
+        photo = _photo_row(req.photoId)
+        if not photo:
+            raise HTTPException(status_code=404, detail="Photo not found")
+        payload = dict(photo)
+        if req.ids:
+            payload["ids"] = [int(i) for i in req.ids]
+        push_screen_command("photos", payload)
+    elif req.type in ("stopVideo", "stopPhotos", "wake"):
         push_screen_command(req.type)
     else:
         raise HTTPException(status_code=400, detail="Unknown screen command")
@@ -2425,6 +2450,127 @@ def delete_video_category(name: str):
 
 
 app.mount("/media/videos", StaticFiles(directory=VIDEOS_DIR), name="videos")
+
+
+# ── Photos ───────────────────────────────────────────────────────────────
+PHOTOS_DIR = os.path.join(DATA_BASE, "photos")
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+os.makedirs(PHOTOS_DIR, exist_ok=True)
+
+
+def _photo_payload(row) -> dict:
+    p = dict(row)
+    p["url"] = f"/media/photos/{urllib.parse.quote(p['filename'])}"
+    return p
+
+
+def _photo_row(photo_id: Optional[int]) -> Optional[dict]:
+    if photo_id is None:
+        return None
+    with get_db() as db:
+        row = db.execute("SELECT * FROM photos WHERE id = ?", (photo_id,)).fetchone()
+    return _photo_payload(row) if row else None
+
+
+def _add_photo_category(db, name: str):
+    if name:
+        db.execute("INSERT OR IGNORE INTO photo_categories (name) VALUES (?)", (name,))
+
+
+@app.get("/api/photos")
+def list_photos():
+    with get_db() as db:
+        photos = [_photo_payload(r) for r in db.execute("SELECT * FROM photos ORDER BY id DESC").fetchall()]
+        cats = [r["name"] for r in db.execute("SELECT name FROM photo_categories ORDER BY name").fetchall()]
+    for p in photos:
+        if p["category"] and p["category"] not in cats:
+            cats.append(p["category"])
+    return {"photos": photos, "categories": cats}
+
+
+@app.post("/api/photos/upload")
+async def upload_photo(request: Request, filename: str, title: str = "", category: str = ""):
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in PHOTO_EXTS:
+        raise HTTPException(status_code=400, detail="Unsupported photo type")
+    stored = f"{int(time_module.time() * 1000)}{ext}"
+    dest = os.path.join(PHOTOS_DIR, stored)
+    tmp = dest + ".part"
+    size = 0
+    try:
+        with open(tmp, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+                size += len(chunk)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise HTTPException(status_code=400, detail="Upload interrupted")
+    if size == 0:
+        os.remove(tmp)
+        raise HTTPException(status_code=400, detail="Empty file")
+    os.replace(tmp, dest)
+    title = title.strip() or os.path.splitext(os.path.basename(filename))[0]
+    category = category.strip()
+    with get_db() as db:
+        cur = db.execute(
+            "INSERT INTO photos (title, category, filename, size, created_at) VALUES (?, ?, ?, ?, ?)",
+            (title, category, stored, size, datetime.now().isoformat(timespec="seconds")))
+        _add_photo_category(db, category)
+        db.commit()
+        photo_id = cur.lastrowid
+    return _photo_row(photo_id)
+
+
+@app.patch("/api/photos/{photo_id}")
+def update_photo(photo_id: int, req: VideoUpdateRequest):
+    if not _photo_row(photo_id):
+        raise HTTPException(status_code=404, detail="Photo not found")
+    with get_db() as db:
+        if req.title is not None and req.title.strip():
+            db.execute("UPDATE photos SET title = ? WHERE id = ?", (req.title.strip(), photo_id))
+        if req.category is not None:
+            db.execute("UPDATE photos SET category = ? WHERE id = ?", (req.category.strip(), photo_id))
+            _add_photo_category(db, req.category.strip())
+        db.commit()
+    return _photo_row(photo_id)
+
+
+@app.delete("/api/photos/{photo_id}")
+def delete_photo(photo_id: int):
+    photo = _photo_row(photo_id)
+    if not photo:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    path = os.path.join(PHOTOS_DIR, photo["filename"])
+    if os.path.exists(path):
+        os.remove(path)
+    with get_db() as db:
+        db.execute("DELETE FROM photos WHERE id = ?", (photo_id,))
+        db.commit()
+    return {"status": "ok"}
+
+
+@app.post("/api/photos/categories")
+def add_photo_category(req: CategoryRequest):
+    name = req.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name required")
+    with get_db() as db:
+        _add_photo_category(db, name)
+        db.commit()
+    return list_photos()
+
+
+@app.delete("/api/photos/categories/{name}")
+def delete_photo_category(name: str):
+    with get_db() as db:
+        db.execute("DELETE FROM photo_categories WHERE name = ?", (name,))
+        db.execute("UPDATE photos SET category = '' WHERE category = ?", (name,))
+        db.commit()
+    return list_photos()
+
+
+app.mount("/media/photos", StaticFiles(directory=PHOTOS_DIR), name="photos")
 
 
 # ── Serve frontend ───────────────────────────────────────────────────────
